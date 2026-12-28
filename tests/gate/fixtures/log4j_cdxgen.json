@@ -1,0 +1,71 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:8f6d1c0b-2a4e-4d0f-b0a7-5e9c1d2f3a44",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-11-28T09:00:00Z",
+    "tools": {
+      "components": [
+        {
+          "group": "@cyclonedx",
+          "name": "cdxgen",
+          "version": "10.9.5",
+          "purl": "pkg:npm/%40cyclonedx/cdxgen@10.9.5",
+          "type": "application",
+          "bom-ref": "pkg:npm/@cyclonedx/cdxgen@10.9.5"
+        }
+      ]
+    },
+    "component": {
+      "group": "com.example",
+      "name": "demo-service",
+      "version": "1.0.0",
+      "purl": "pkg:maven/com.example/demo-service@1.0.0?type=jar",
+      "bom-ref": "pkg:maven/com.example/demo-service@1.0.0?type=jar",
+      "type": "application"
+    }
+  },
+  "components": [
+    {
+      "group": "org.apache.logging.log4j",
+      "name": "log4j-core",
+      "version": "2.14.1",
+      "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1?type=jar",
+      "bom-ref": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1?type=jar",
+      "type": "library",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "SrcFile",
+          "value": "pom.xml"
+        }
+      ],
+      "evidence": {
+        "identity": {
+          "field": "purl",
+          "confidence": 1,
+          "methods": [
+            {
+              "technique": "manifest-analysis",
+              "confidence": 1,
+              "value": "pom.xml"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:maven/com.example/demo-service@1.0.0?type=jar",
+      "dependsOn": [
+        "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1?type=jar"
+      ]
+    },
+    {
+      "ref": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1?type=jar",
+      "dependsOn": []
+    }
+  ]
+}

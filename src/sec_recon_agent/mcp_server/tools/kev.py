@@ -12,6 +12,7 @@ ExploitDB: host-locked redirects, hard size cap, typed errors.
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -25,14 +26,17 @@ from sec_recon_agent.mcp_server.errors import (
     KevDownloadError,
     MalformedKevPayloadError,
 )
+from sec_recon_agent.mcp_server.lazy_cache import AsyncLazyCache
 from sec_recon_agent.mcp_server.models import (
+    ISO_DATE_PATTERN,
     KEV_NOTES_CHARS,
     KEV_REQUIRED_ACTION_CHARS,
+    KEV_VENDOR_PRODUCT_CHARS,
     KEV_VULNERABILITY_NAME_CHARS,
     CveIdStr,
     KevCheck,
 )
-from sec_recon_agent.mcp_server.security import fence_untrusted
+from sec_recon_agent.mcp_server.security import fence_untrusted, whole_identifier
 from sec_recon_agent.observability import get_tracer
 
 log = structlog.get_logger()
@@ -49,8 +53,7 @@ KEV_FETCH_TIMEOUT_SECONDS = 60.0
 # point where a hostile payload could exhaust memory.
 KEV_MAX_BYTES = 50 * 1024 * 1024
 
-_kev_index: dict[str, dict[str, Any]] | None = None
-_kev_init_lock = asyncio.Lock()
+_ISO_DATE_RE = re.compile(ISO_DATE_PATTERN)
 
 
 def _cache_path() -> Path:
@@ -94,20 +97,35 @@ async def _download_kev_catalog(path: Path) -> None:
     except httpx.TransportError as exc:
         raise KevDownloadError(f"Transport error fetching KEV catalog: {exc}") from exc
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # The catalog is 5-20 MB: hand the write to a thread so the event loop
-    # keeps serving other tool calls during a refresh.
-    await asyncio.to_thread(path.write_bytes, bytes(buffer))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The catalog is 5-20 MB: hand the write to a thread so the event loop
+        # keeps serving other tool calls during a refresh.
+        await asyncio.to_thread(path.write_bytes, bytes(buffer))
+    except OSError as exc:
+        # Same rule as the read side: the path and OS text stay server-side.
+        log.warning("kev_cache_write_failed", path=str(path), error=str(exc))
+        raise KevDownloadError("KEV catalog cache could not be written") from exc
     log.info("kev_catalog_download_done", bytes=len(buffer), path=str(path))
 
 
 def _parse_catalog_into_index(path: Path) -> dict[str, dict[str, Any]]:
-    """Build a cveID -> entry map from the CISA KEV JSON catalog."""
+    """Build a cveID -> entry map from the CISA KEV JSON catalog.
+
+    The error raised here reaches the MCP client, so it names the failure
+    class only. The OS error text and the cache path stay server-side, in
+    the log line and in the chained cause the span records.
+    """
     try:
         with path.open("r", encoding="utf-8") as f:
             payload = json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise MalformedKevPayloadError(f"Failed to parse KEV JSON: {exc}") from exc
+    except OSError as exc:
+        log.warning("kev_cache_read_failed", path=str(path), error=str(exc))
+        raise MalformedKevPayloadError("KEV catalog cache could not be read") from exc
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError: a corrupt or non-JSON cache.
+        log.warning("kev_cache_parse_failed", path=str(path), error=str(exc))
+        raise MalformedKevPayloadError("Failed to parse KEV JSON") from exc
 
     vulnerabilities = payload.get("vulnerabilities")
     if not isinstance(vulnerabilities, list):
@@ -125,25 +143,21 @@ def _parse_catalog_into_index(path: Path) -> dict[str, dict[str, Any]]:
     return index
 
 
-async def _ensure_kev_index() -> dict[str, dict[str, Any]]:
-    global _kev_index
-    if _kev_index is not None:
-        return _kev_index
-    async with _kev_init_lock:
-        if _kev_index is not None:
-            return _kev_index
-        path = _cache_path()
-        if not _is_cache_fresh(path):
-            await _download_kev_catalog(path)
-        _kev_index = _parse_catalog_into_index(path)
-        log.info("kev_index_loaded", catalog_size=len(_kev_index))
-        return _kev_index
+async def _load_kev_index() -> dict[str, dict[str, Any]]:
+    path = _cache_path()
+    if not _is_cache_fresh(path):
+        await _download_kev_catalog(path)
+    index = _parse_catalog_into_index(path)
+    log.info("kev_index_loaded", catalog_size=len(index))
+    return index
+
+
+_kev_index = AsyncLazyCache(_load_kev_index)
 
 
 def _reset_kev_index() -> None:
     """Test-only: drop the in-memory index cache."""
-    global _kev_index
-    _kev_index = None
+    _kev_index.reset()
 
 
 def _coerce_str(value: Any, max_len: int) -> str | None:
@@ -183,7 +197,7 @@ async def kev_check(cve_id: CveIdStr) -> KevCheck:
         log.info("kev_check_start", cve_id=cve_id)
 
         try:
-            index = await _ensure_kev_index()
+            index = await _kev_index.get()
         except Exception as exc:
             span.set_attribute("tool.success", False)
             span.record_exception(exc)
@@ -197,23 +211,29 @@ async def kev_check(cve_id: CveIdStr) -> KevCheck:
             log.info("kev_check_done", cve_id=cve_id, in_catalog=False)
             return result
 
-        # vendor_project / product / *_date are short structured identifiers;
-        # vulnerability_name / required_action / notes are free-text fields
-        # authored upstream by vendors and researchers. Fence the free-text
-        # set so any instruction-like content reaches the LLM inside the
-        # untrusted-content boundary (same pattern as cve_lookup with NVD
-        # descriptions).
+        # The dates are validated as ISO dates. Every other string is free
+        # text authored upstream by vendors and researchers, vendor and
+        # product names included (several words, so no charset tells a name
+        # from prose): fence it so any instruction-like content reaches the
+        # LLM inside the untrusted-content boundary (same pattern as
+        # cve_lookup with NVD descriptions).
         result = KevCheck(
             cve_id=cve_id,
             in_catalog=True,
-            vendor_project=_coerce_str(entry.get("vendorProject"), 200),
-            product=_coerce_str(entry.get("product"), 200),
+            vendor_project=fence_untrusted(
+                _coerce_str(entry.get("vendorProject"), KEV_VENDOR_PRODUCT_CHARS),
+                max_chars=KEV_VENDOR_PRODUCT_CHARS,
+            ),
+            product=fence_untrusted(
+                _coerce_str(entry.get("product"), KEV_VENDOR_PRODUCT_CHARS),
+                max_chars=KEV_VENDOR_PRODUCT_CHARS,
+            ),
             vulnerability_name=fence_untrusted(
                 _coerce_str(entry.get("vulnerabilityName"), KEV_VULNERABILITY_NAME_CHARS),
                 max_chars=KEV_VULNERABILITY_NAME_CHARS,
             ),
-            date_added=_coerce_str(entry.get("dateAdded"), 32),
-            due_date=_coerce_str(entry.get("dueDate"), 32),
+            date_added=whole_identifier(entry.get("dateAdded"), _ISO_DATE_RE),
+            due_date=whole_identifier(entry.get("dueDate"), _ISO_DATE_RE),
             required_action=fence_untrusted(
                 _coerce_str(entry.get("requiredAction"), KEV_REQUIRED_ACTION_CHARS),
                 max_chars=KEV_REQUIRED_ACTION_CHARS,

@@ -23,7 +23,14 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { useTriage } from "@/hooks/use-triage";
-import { COMMANDS, GROUP_ORDER, type CommandCtx, type PaletteCommand } from "@/lib/commands";
+import {
+  COMMANDS,
+  GROUP_ORDER,
+  isSharedRoute,
+  routeOf,
+  type CommandCtx,
+  type PaletteCommand,
+} from "@/lib/commands";
 import { DOCS_SELECT_EVENT } from "@/lib/nav-events";
 import type { DocSearchHit } from "@/lib/docs-search";
 
@@ -47,6 +54,13 @@ function paletteFilter(value: string, search: string, keywords?: string[]): numb
 
 const DOC_HITS_LIMIT = 6;
 
+// On /r the triage context is not the report on screen, so the registry asks
+// the page instead. `visible` runs on every provider render, and opening the
+// palette is one, so each opening reads the page again.
+function pageHas(elementId: string): boolean {
+  return typeof document !== "undefined" && document.getElementById(elementId) !== null;
+}
+
 // Global Cmd+K / Ctrl+K palette. Provider-hoisted (next to TriageProvider in
 // providers.tsx) so the keydown listener and the dialog exist on every route,
 // and report-scoped commands can read the triage context.
@@ -61,10 +75,7 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
   const [open, setOpen] = useState(false);
   const [searchDocs, setSearchDocs] = useState<SearchDocsFn | null>(null);
   const router = useRouter();
-  // Demo exports build with trailingSlash, so usePathname reports "/triage/";
-  // normalize so the registry's exact-path checks hold in both build modes.
-  const rawPathname = usePathname();
-  const pathname = rawPathname !== "/" ? rawPathname.replace(/\/$/, "") : "/";
+  const pathname = routeOf(usePathname());
   const { state, entries, selectedId, run } = useTriage();
 
   useEffect(() => {
@@ -100,11 +111,15 @@ export function CommandPaletteProvider({ children }: { children: React.ReactNode
   // otherwise the selected entry's persisted report.
   const selected = entries.find((e) => e.id === selectedId) ?? null;
   const isLiveSelection = state.currentEntryId !== null && state.currentEntryId === selectedId;
-  const report = isLiveSelection ? state.report : (selected?.report ?? null);
-  const query = selected?.query;
+  // On /r that selection is not the report on screen, so it never enters the
+  // palette context; the registry guards the same route a second time.
+  const onSharedRoute = isSharedRoute(pathname);
+  const ownReport = isLiveSelection ? state.report : (selected?.report ?? null);
+  const report = onSharedRoute ? null : ownReport;
+  const query = onSharedRoute ? undefined : selected?.query;
 
   const ctx = useMemo<CommandCtx>(
-    () => ({ router, pathname, report, query, runTriage: run }),
+    () => ({ router, pathname, report, query, pageHas, runTriage: run }),
     [router, pathname, report, query, run],
   );
 

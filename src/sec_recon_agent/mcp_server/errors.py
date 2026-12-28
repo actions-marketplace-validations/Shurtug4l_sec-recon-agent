@@ -108,5 +108,12 @@ class OsvRequestError(OsvError):
     4xx client error, or an over-cap response body."""
 
 
+class OsvRateLimitError(OsvRequestError):
+    """OSV.dev returned 429. Not retried here, like any 4xx, but it says OSV
+    is not serving rather than that one package was refused: callers that
+    track availability (the SBOM gate's outage breaker) tell it apart by
+    this type."""
+
+
 class MalformedOsvPayloadError(OsvError):
     """OSV.dev response did not match the expected schema."""

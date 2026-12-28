@@ -20,73 +20,14 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { SSVC_TRACE_EVENT } from "@/lib/nav-events";
+import { SSVC_RULES } from "@/lib/ssvc-rules";
 import { cn } from "@/lib/utils";
 import type { SsvcAssessment, SsvcDecision } from "@/lib/types";
 
-// Static mirror of the eight first-match-wins rules in
-// src/sec_recon_agent/agent/ssvc.py::decide_for_signals. THAT function is the
-// authority; this table only re-tells it so the report can show WHY a verdict
-// was reached, not just its rule id. Keep the ids, order, and outcomes in sync
-// with the backend (a new or reordered rule there must change this table). The
-// thresholds match the module constants (EPSS high = 0.5 prob or 0.95
-// percentile; elevated = 0.10 prob).
-interface Rule {
-  id: string;
-  outcome: SsvcDecision;
-  when: string; // plain-language condition, in the LLM-free voice of the code
-  signal: string; // the mono predicate, mirroring the guard in the code
-}
-
-const SSVC_RULES: Rule[] = [
-  {
-    id: "ransomware",
-    outcome: "Act",
-    when: "Associated with known ransomware campaigns (CISA's top escalator on a KEV entry).",
-    signal: "known_ransomware = true",
-  },
-  {
-    id: "kev-active-exploitation",
-    outcome: "Act",
-    when: "On the CISA KEV catalog: exploitation in the wild is confirmed, not predicted.",
-    signal: "in_kev = true",
-  },
-  {
-    id: "public-exploit+high-epss",
-    outcome: "Act",
-    when: "Public exploit code exists and EPSS predicts high near-term exploitation: effectively imminent.",
-    signal: "exploit_public AND epss_high",
-  },
-  {
-    id: "public-exploit",
-    outcome: "Attend",
-    when: "A public exploit or proof-of-concept exists, without an active-exploitation or high-EPSS signal.",
-    signal: "exploit_public",
-  },
-  {
-    id: "high-epss",
-    outcome: "Attend",
-    when: "EPSS predicts high near-term exploitation, with no known public exploit yet.",
-    signal: "epss_high",
-  },
-  {
-    id: "elevated-epss",
-    outcome: "Track*",
-    when: "EPSS is elevated but below the high-risk threshold: worth watching, not yet attending.",
-    signal: "epss_probability >= 0.10",
-  },
-  {
-    id: "high-severity-no-exploitation",
-    outcome: "Track*",
-    when: "High or critical CVSS severity with no exploitation signal observed yet.",
-    signal: "severity in {critical, high}",
-  },
-  {
-    id: "baseline",
-    outcome: "Track",
-    when: "No active-exploitation, public-exploit, or high-EPSS signal observed.",
-    signal: "default",
-  },
-];
+// SSVC_RULES (lib/ssvc-rules.ts) is the static mirror of the eight
+// first-match-wins rules in src/sec_recon_agent/agent/ssvc.py::decide_for_signals.
+// THAT function is the authority; the trace only re-tells it so the report can
+// show WHY a verdict was reached, not just its rule id.
 
 // Outcome accent, redundant with the outcome label (never color alone). Mirrors
 // the report's SsvcVerdict ladder and the hero's RUNG_META rather than importing
@@ -119,9 +60,11 @@ const STATUS_META: Record<
 export function SsvcDecisionTrace({
   ssvc,
   shared = false,
+  driverListed = true,
 }: {
   ssvc: SsvcAssessment;
   shared?: boolean;
+  driverListed?: boolean;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -172,12 +115,16 @@ export function SsvcDecisionTrace({
               {ssvc.driving_cve ? (
                 <>
                   {" for "}
-                  <a
-                    href={`#cve-${ssvc.driving_cve}`}
-                    className="font-mono text-primary hover:underline"
-                  >
-                    {ssvc.driving_cve}
-                  </a>
+                  {driverListed ? (
+                    <a
+                      href={`#cve-${ssvc.driving_cve}`}
+                      className="font-mono text-primary hover:underline"
+                    >
+                      {ssvc.driving_cve}
+                    </a>
+                  ) : (
+                    <span className="font-mono">{ssvc.driving_cve}</span>
+                  )}
                 </>
               ) : null}
               . The first rule whose condition holds sets the verdict; the rules

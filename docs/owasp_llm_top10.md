@@ -82,7 +82,7 @@ Mitigations are layered, not perfect. A "mitigated" status means the project app
 
 **How**:
 - **Pydantic-typed output**: the agent's only valid output is `TriageReport` (`src/sec_recon_agent/agent/schema.py`). The LLM cannot return free text that bypasses field validation; `cvss_v3_score` is `float | None ge=0 le=10`, `cve_id` is regex-constrained, etc.
-- **Frontend rendering**: React auto-escapes JSX text content. The triage report's free-text fields (`summary`, `recommended_action`) are inserted as text nodes, not `dangerouslySetInnerHTML`. URL fields (`nvd_url`, `kev.url`, etc.) are validated as `HttpUrl` server-side before reaching the browser.
+- **Frontend rendering**: React auto-escapes JSX text content. The triage report's free-text fields (`summary`, `recommended_action`) are inserted as text nodes, not `dangerouslySetInnerHTML`. Reference URLs (`nvd_url`, the ATT&CK `url` fields) are derived server-side from the validated ids (`agent/references.py`), and the Markdown export escapes every free-text field. Other URL fields are validated as `HttpUrl` server-side before reaching the browser.
 - **SSE error event sanitization**: see LLM02.
 
 **Tests**:
@@ -129,11 +129,11 @@ The audit trail and the rate-limit are the only side effects of `/v1/triage`, an
 
 **Status**: partial (grounding posture).
 
-**How**: every claim in the `TriageReport` is sourced from a typed tool call. The reasoning chain (`reasoning_chain` field) is an audit log of which tools were called and what they returned. The `confidence` field constrains over-claiming: when tools return no match, the agent is instructed to set `confidence=LOW` and explain what was missing in `recommended_action`.
+**How**: the model copies the report's CVE ids, signal fields and ATT&CK ids from typed tool returns and a server-side verifier re-checks them (below); summary, severity and recommended action are model-written and not re-checked. The reasoning chain (`reasoning_chain` field) is the model's own account of its tool calls. The `confidence` field constrains over-claiming: when tools return no match, the agent is instructed to set `confidence=LOW` and explain what was missing in `recommended_action`.
 
 The 11-case golden eval set (`src/sec_recon_agent/eval/golden_set.py`) measures hallucination resistance through soft assertions: severity within +-1 of the expected baseline and >= 50% recall on expected CVE IDs. A regression on the prompt or the model surfaces as drift in the score.
 
-Since S3, compliance with the no-invention contract is also *checked*, not just instructed: after every run the server re-verifies each tool-derived claim (CVE identity, CVSS, KEV, EPSS, exploit flags, ATT&CK ids) against the tool returns captured from the run's message history, and stamps the deterministic outcome onto `TriageReport.grounding` (`grounded` / `suspect` / `not_evaluated`, with per-claim findings) and `grounding_status` into the hash-chained audit trail. See `agent/grounding.py` and the design.md decisions log.
+Since S3, compliance with the no-invention contract is also *checked*, not just instructed: after every run the server re-verifies the CVE ids, the signal fields (CVSS, KEV, EPSS, exploit and ransomware flags) and the ATT&CK ids against the tool returns captured from the run's message history, and stamps the deterministic outcome onto `TriageReport.grounding` (`grounded` / `suspect` / `not_evaluated`, with per-claim findings) and `grounding_status` into the hash-chained audit trail. See `agent/grounding.py` and the design.md decisions log.
 
 **Why partial**: the model can still phrase a correct triage in misleading prose. The structured fields constrain the contract; the prose is best-effort.
 

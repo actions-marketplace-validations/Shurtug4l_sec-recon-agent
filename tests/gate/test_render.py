@@ -111,6 +111,19 @@ class TestGateSarif:
         assert "unknown severity" in rule["shortDescription"]["text"]
         assert run["results"][0]["level"] == "warning"
 
+    def test_a_finding_without_a_fixed_version_does_not_claim_upstream_lists_none(
+        self,
+    ) -> None:
+        # fixed_version is None when OSV lists no fix and also when it listed
+        # one the lookup could not carry: the sentence has to hold for both.
+        doc = gate_to_sarif(report([finding()]), artifact_uri="sbom.json")
+        help_text = doc["runs"][0]["tool"]["driver"]["rules"][0]["help"]["text"]
+        assert (
+            "No usable fixed version in the OSV answer for GHSA-aaaa-bbbb-cccc; review the "
+            "advisory and mitigate or replace the dependency."
+        ) in help_text
+        assert "listed upstream" not in help_text
+
     def test_critical_finding_renders_error_level_and_security_severity(self) -> None:
         doc = gate_to_sarif(report([cve_finding("liba")]), artifact_uri="sbom.json")
         run = doc["runs"][0]

@@ -10,7 +10,7 @@
 // Scope, and why it is complementary to the gen-docs gate (not redundant):
 //   - Corpus cross-link integrity (every P10-rewritten data-doc-* link resolves)
 //     is validated at BUILD time in scripts/gen-docs.mjs, over docs-generated.json
-//     where all 15 docs' HTML exists. The /docs route is a client component whose
+//     where every doc's HTML exists. The /docs route is a client component whose
 //     export server-renders ONLY the default doc, so the other docs' cross-links
 //     are simply not in out/ — a browser/DOM check here would miss them. That gate
 //     owns the doc-to-doc graph; this one owns the exported site's own links.

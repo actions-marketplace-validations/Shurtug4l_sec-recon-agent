@@ -39,8 +39,9 @@ def _vex_purl(finding: GateFinding) -> str | None:
 def _action(finding: GateFinding) -> str:
     if finding.fixed_version:
         return f"Upgrade {finding.component_name} to {finding.fixed_version} or later."
+    # None also when OSV listed a fixed version the lookup could not carry.
     return (
-        f"No fixed version listed upstream for {finding.osv_id}; review the "
+        f"No usable fixed version in the OSV answer for {finding.osv_id}; review the "
         "advisory and mitigate or replace the dependency."
     )
 

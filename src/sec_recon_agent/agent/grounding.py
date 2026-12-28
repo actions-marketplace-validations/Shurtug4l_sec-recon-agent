@@ -6,12 +6,24 @@ ids) against the tool returns captured from the run's message history, and
 produces a GroundingAssessment the API stamps onto the report (same
 server-side authority pattern as agent/ssvc.py).
 
-Claim policy, designed to never accuse falsely:
+Claim policy, designed not to accuse falsely on signal fields; identity is
+the one claim that fails toward caution:
 - Only positive / non-default claims can be UNBACKED. A CVE left at
   `in_kev_catalog=False` with no kev_check call is the honest default, not a
   fabrication; `in_kev_catalog=True` with no supporting kev_check return is.
+- Listing a CVE claims it exists, and only a return that proves it backs the
+  claim: an NVD record that is not Rejected (cve_lookup, patch_lookup), an
+  OSV id or alias, a search candidate, a KEV entry, an EPSS score. An id a
+  tool was merely asked about, or one sitting in raw SBOM, Nmap or query
+  text, is not backed. So a real CVE none of those returns covered (NVD
+  down, not in KEV, no EPSS score yet) reads UNBACKED: exports assert on
+  this claim, and a wrong `affected` costs more than a withheld one.
 - MISMATCH fires in both directions once evidence exists: downplaying a
   tool-confirmed signal contradicts the trajectory just as much as inflating.
+- Leaving a CVE out is a claim too, once the tools flagged it Attend or higher
+  (agent/ssvc.py::omitted_cves): a report that drops it contradicts the
+  trajectory. Softer signals are an editorial choice, and a full report that
+  kept CVEs at least as urgent had no room for it.
 - Only STRUCTURED tool fields count as evidence. Fenced free text is
   untrusted upstream prose, never proof. When a successful return could not
   be parsed back into its typed model, affected claims degrade to
@@ -27,12 +39,20 @@ from collections.abc import Sequence
 
 from sec_recon_agent.agent.evidence import Evidence, build_evidence, mentions_cve
 from sec_recon_agent.agent.schema import (
+    GROUNDING_SUBJECT_MAX,
     CVEReference,
     GroundingAssessment,
     GroundingClaim,
     GroundingClaimStatus,
     GroundingStatus,
+    SsvcDecision,
     TriageReport,
+)
+from sec_recon_agent.agent.ssvc import (
+    decide_for_signals,
+    decision_rank,
+    omitted_cves,
+    signals_from_evidence,
 )
 from sec_recon_agent.agent.trajectory import ToolInvocation
 from sec_recon_agent.mcp_server.models import EpssStatus
@@ -42,6 +62,8 @@ from sec_recon_agent.mcp_server.models import EpssStatus
 CVSS_SCORE_TOLERANCE = 0.05
 EPSS_TOLERANCE = 0.01
 MAX_FINDINGS = 40
+# The most CVEs a report can hold: past it, leaving one out is not a choice.
+REPORT_CVE_CAP: int = TriageReport.model_json_schema()["properties"]["cves"]["maxItems"]
 
 
 class _Collector:
@@ -64,7 +86,7 @@ class _Collector:
         if status is not GroundingClaimStatus.SUPPORTED:
             self.findings.append(
                 GroundingClaim(
-                    subject=subject[:40],
+                    subject=subject[:GROUNDING_SUBJECT_MAX],
                     field=claim_field[:40],
                     status=status,
                     detail=detail[:200] if detail else None,
@@ -100,6 +122,32 @@ def _absence_status(
     return GroundingClaimStatus.UNBACKED
 
 
+def _check_omissions(collector: _Collector, evidence: Evidence, report: TriageReport) -> None:
+    """Record each CVE the tools flagged that the report had room for and dropped.
+
+    Room is counted in distinct CVE ids: a list padded with repeats of one CVE
+    is not full, so it cannot excuse leaving another out. Each distinct id
+    ranks at its most urgent reading, as several tool returns do in ssvc.py.
+    """
+    ranks: dict[str, int] = {}
+    for cve in report.cves:
+        cve_id = cve.cve_id.upper()
+        rank = decision_rank(decide_for_signals(signals_from_evidence(cve, evidence).signals)[0])
+        ranks[cve_id] = max(rank, ranks.get(cve_id, rank))
+    full = len(ranks) >= REPORT_CVE_CAP
+    least_urgent = min(ranks.values(), default=-1)
+    for omitted in omitted_cves(ranks, evidence):
+        rank = decision_rank(omitted.decision)
+        if rank < decision_rank(SsvcDecision.ATTEND) or (full and least_urgent >= rank):
+            continue
+        collector.record(
+            omitted.cve_id,
+            "cves",
+            GroundingClaimStatus.MISMATCH,
+            f"tools decide {omitted.decision.value} ({omitted.rule}), the report leaves it out",
+        )
+
+
 def verify_grounding(
     report: TriageReport,
     invocations: Sequence[ToolInvocation] | None,
@@ -118,6 +166,8 @@ def verify_grounding(
 
     for cve in report.cves:
         _check_cve(collector, evidence, cve)
+
+    _check_omissions(collector, evidence, report)
 
     for technique in report.attack_techniques:
         if technique.id in evidence.attack_ids:
@@ -143,9 +193,13 @@ def verify_grounding(
 def _check_cve(collector: _Collector, evidence: Evidence, cve: CVEReference) -> None:
     cve_id = cve.cve_id.upper()
 
-    # Identity first: a CVE id no tool was asked about and no tool returned is
-    # the strongest fabrication signal. One finding, no per-field pile-on.
-    if cve_id not in evidence.mentioned_cve_ids:
+    # Identity first, and only a return that proves the CVE exists backs it:
+    # kev_check and epss_score answer for any id, so being asked about one is
+    # not proof. Exports assert `affected` on this claim.
+    if cve_id in evidence.proven_cve_ids:
+        collector.record(cve_id, "cve_id", GroundingClaimStatus.SUPPORTED)
+    else:
+        asked = cve_id in evidence.mentioned_cve_ids
         status = GroundingClaimStatus.UNBACKED
         for unparsed in evidence.unparsed.values():
             if any(mentions_cve(inv, cve_id) for inv in unparsed):
@@ -155,10 +209,13 @@ def _check_cve(collector: _Collector, evidence: Evidence, cve: CVEReference) -> 
             cve_id,
             "cve_id",
             status,
-            "not present in any tool call or structured tool return",
+            "no tool return proves this CVE exists"
+            if asked
+            else "no tool was asked about this id and no structured tool return names it",
         )
-        return
-    collector.record(cve_id, "cve_id", GroundingClaimStatus.SUPPORTED)
+        if not asked:
+            # The strongest fabrication signal. One finding, no per-field pile-on.
+            return
 
     _check_cvss(collector, evidence, cve_id, cve.cvss_v3_score)
     _check_exploit_signal(collector, evidence, cve_id, cve.exploits_public)

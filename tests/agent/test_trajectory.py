@@ -1,6 +1,9 @@
 """Tests for the message-history -> ToolInvocation extraction."""
 
+from pydantic import BaseModel
+from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
@@ -9,6 +12,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from sec_recon_agent.agent.trajectory import extract_tool_invocations
 
@@ -98,6 +102,49 @@ def test_non_tool_parts_and_alien_messages_are_skipped() -> None:
 
 def test_empty_history_yields_no_invocations() -> None:
     assert extract_tool_invocations([]) == []
+
+
+def test_a_return_for_a_tool_that_was_not_executed_is_no_return() -> None:
+    messages = [
+        _call("cve_lookup", "c1", {"cve_id": "CVE-2099-0001"}),
+        _return("cve_lookup", "c1", "Tool not executed - a final result was already processed."),
+    ]
+    invocation = extract_tool_invocations(messages)[0]
+    assert (invocation.outcome, invocation.content) == ("no_return", None)
+
+
+class _Answer(BaseModel):
+    text: str
+
+
+async def test_a_tool_called_beside_the_final_result_never_ran() -> None:
+    """A real run, so the shape is pydantic-ai's own: it does not execute a
+    function tool called in the response that carries the accepted output,
+    and writes a successful return for it. A reworded return must fail here."""
+    executed: list[str] = []
+
+    def kev_check(cve_id: str) -> dict[str, object]:
+        executed.append(cve_id)
+        return {"cve_id": cve_id, "in_catalog": True}
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(tool_name=info.output_tools[0].name, args={"text": "done"}),
+                ToolCallPart(tool_name="kev_check", args={"cve_id": "CVE-2099-0001"}),
+            ],
+        )
+
+    agent = Agent(FunctionModel(respond), output_type=_Answer, tools=[kev_check])
+    result = await agent.run("triage")
+
+    assert executed == []
+    skipped = [
+        inv
+        for inv in extract_tool_invocations(result.all_messages())
+        if inv.tool_name == "kev_check"
+    ]
+    assert [(inv.outcome, inv.content) for inv in skipped] == [("no_return", None)]
 
 
 def test_preserves_call_order() -> None:

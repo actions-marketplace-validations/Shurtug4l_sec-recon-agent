@@ -13,7 +13,10 @@ Privacy posture (default-on safe):
   compliance posture allows it.
 
 Compliance angle:
-- EU AI Act art. 12 ("record-keeping") and ISO/IEC 42001 require
-  auditable trails for AI-system decisions. This module provides
-  the substrate; the policy of what to retain stays in settings.
+- EU AI Act art. 12 ("record-keeping") requires event logs of high-risk
+  AI systems, and ISO/IEC 42001 expects auditable records. On the
+  author's reading in docs/eu_ai_act.md this system is not high-risk,
+  so the trail is kept by choice.
+  This module provides the substrate; the policy of what to retain
+  stays in settings.
 """

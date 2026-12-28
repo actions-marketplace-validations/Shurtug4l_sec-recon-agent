@@ -73,7 +73,7 @@ const EXTERNAL_ROUTE = { scorecard: "/scorecard" };
 const GROUPS = [
   { name: "Overview", slugs: ["readme"] },
   { name: "Engineering & operations", slugs: ["design", "tools", "evaluation", "running", "frontend", "contributing"] },
-  { name: "Governance & security", slugs: ["owasp_llm_top10", "mitre_atlas", "iso_42001", "mcp_self_audit", "security_findings", "security"] },
+  { name: "Governance & security", slugs: ["owasp_llm_top10", "mitre_atlas", "iso_42001", "eu_ai_act", "mcp_self_audit", "security_findings", "security"] },
   { name: "Narrative", slugs: ["case_study", "triage_walkthrough"] },
 ];
 
@@ -88,6 +88,7 @@ const NAV_LABEL = {
   owasp_llm_top10: "OWASP LLM Top 10",
   mitre_atlas: "MITRE ATLAS",
   iso_42001: "ISO 42001",
+  eu_ai_act: "EU AI Act",
   mcp_self_audit: "MCP self-audit",
   security_findings: "Security findings",
   security: "Security policy",
@@ -124,14 +125,14 @@ const SCHEMA = {
 // remark plugin: strip images and image-only links from the corpus. No doc uses
 // a raster image for content (diagrams are ```mermaid fences, rendered client-
 // side); the only images are the README's shields.io badges (a link wrapping an
-// image) and the demo GIF — GitHub-landing chrome that would be a dead relative
+// image) and the README screenshot: GitHub-landing chrome that would be a dead relative
 // path or an external request in-app. Runs BEFORE title/lead extraction so the
 // removed badge paragraph cannot be mistaken for the lead blurb. The README
-// keeps its badges/GIF on GitHub; only the in-app rendering drops them.
+// keeps its badges and screenshot on GitHub; only the in-app rendering drops them.
 function stripBadgesAndImages() {
   const isBlank = (n) => n.type === "text" && n.value.trim() === "";
   return (tree) => {
-    // Standalone images (the demo GIF).
+    // Standalone images (the README screenshot).
     visit(tree, "image", (_node, index, parent) => {
       if (parent && index !== null) {
         parent.children.splice(index, 1);

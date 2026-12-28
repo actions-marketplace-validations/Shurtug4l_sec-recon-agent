@@ -39,6 +39,7 @@ const COLUMNS: { heading: string; links: FooterLink[] }[] = [
       { label: "OWASP LLM Top 10", href: "/docs?doc=owasp_llm_top10" },
       { label: "MITRE ATLAS", href: "/docs?doc=mitre_atlas" },
       { label: "ISO/IEC 42001", href: "/docs?doc=iso_42001" },
+      { label: "EU AI Act", href: "/docs?doc=eu_ai_act" },
       { label: "MCP self-audit", href: "/docs?doc=mcp_self_audit" },
     ],
   },

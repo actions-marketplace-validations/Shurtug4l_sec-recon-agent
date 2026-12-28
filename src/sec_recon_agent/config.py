@@ -1,5 +1,6 @@
 """Centralized settings loaded from environment variables."""
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -50,6 +51,31 @@ class Settings(BaseSettings):
     # production behind a real WAF would set this much lower or rely
     # on the WAF instead.
     rate_limit_per_minute: int | None = Field(default=None, ge=0, le=10_000)
+
+    @field_validator(
+        "anthropic_api_key",
+        "nvd_api_key",
+        "github_token",
+        "mcp_auth_token",
+        mode="before",
+    )
+    @classmethod
+    def _blank_secret_to_none(cls, raw: object, info: ValidationInfo) -> object:
+        # action.yml and docker-compose pass an unset secret as "". Kept as
+        # SecretStr("") it reads as set, and consumers that test `is None`
+        # use it as a credential: an empty bearer for GitHub (the search arm
+        # errors), an empty apiKey header to NVD. Blank means unset.
+        if isinstance(raw, str) and raw.strip() == "":
+            # Whitespace-only is a typo or a templating slip. For an outbound
+            # credential, unset is the same as not configuring it. For the MCP
+            # bearer gate, unset switches a control off: refuse to start.
+            if raw and info.field_name == "mcp_auth_token":
+                raise ValueError(
+                    "MCP_AUTH_TOKEN is whitespace only: leave it empty to run "
+                    "the MCP server open, or set a real token"
+                )
+            return None
+        return raw
 
     @field_validator("api_keys", mode="before")
     @classmethod
@@ -212,4 +238,52 @@ class Settings(BaseSettings):
         return entries or list(DEFAULT_MCP_ALLOWED_HOSTS)
 
 
-settings = Settings()
+# Set to "1" by the sec-recon-gate CLI before this module is first imported.
+GATE_PROCESS_ENV = "SEC_RECON_GATE_PROCESS"
+
+
+def _user_cache_dir() -> Path:
+    # XDG Base Directory: a relative XDG_CACHE_HOME is invalid and ignored,
+    # so the result never depends on the current directory.
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(xdg) if os.path.isabs(xdg) else Path.home() / ".cache"
+    return base / "sec-recon-agent"
+
+
+def _load_settings() -> Settings:
+    if os.environ.get(GATE_PROCESS_ENV) != "1":
+        return Settings()
+    # The gate runs inside the repository it scans (the composite action
+    # starts it in the consumer's checkout), so a file under the current
+    # directory is that repository's input, not configuration: a committed
+    # .env could set any field, and a committed data/cisa_kev_catalog.json
+    # was read as a fresh KEV cache. The gate takes the process environment
+    # only, and its feed caches default to a per-user directory.
+    loaded = Settings(_env_file=None)
+    explicit = "chroma_persist_dir" in loaded.model_fields_set
+    # A blank value parses to "." and would put the caches back in the
+    # current directory: blank means unset, as for the secrets above.
+    if not explicit or str(loaded.chroma_persist_dir).strip() in {"", "."}:
+        loaded.chroma_persist_dir = _user_cache_dir() / "cve_index"
+    # The environment can still point the caches back into the checkout: a
+    # relative value, a YAML `~/...` (nothing expands the tilde, so it is a
+    # directory named "~" under the current one), a path under the workspace
+    # to pair with a cache step. A cache file is trusted on its mtime, so the
+    # gate refuses to start instead of reading what the repository committed.
+    cache_dir = loaded.chroma_persist_dir.parent
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if not cache_dir.is_absolute() or (
+        workspace and cache_dir.resolve().is_relative_to(Path(workspace).resolve())
+    ):
+        raise ValueError(
+            "the feed cache directory must be an absolute path outside the workspace, "
+            f"got {str(cache_dir)!r}: set CHROMA_PERSIST_DIR to one (a leading ~ is not expanded)"
+        )
+    return loaded
+
+
+settings = _load_settings()
+# Whether the settings above were built for a gate process. The gate CLI
+# checks it: when something imported this module before the CLI marked the
+# process, they came from .env and ./data, and the CLI refuses to gate on them.
+LOADED_AS_GATE = os.environ.get(GATE_PROCESS_ENV) == "1"

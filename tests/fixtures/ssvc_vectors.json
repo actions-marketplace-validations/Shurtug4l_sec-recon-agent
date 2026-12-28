@@ -1,0 +1,357 @@
+{
+  "about": "SSVC decisions both implementations must give. src/sec_recon_agent/agent/ssvc.py is the authority and frontend/src/lib/ssvc-rules.ts mirrors it for shared links. Run by tests/agent/test_ssvc_vectors.py and frontend/scripts/ssvc-rules.test.mjs: a change to a rule, a threshold, the reduction or the omitted-CVE filter fails one side until the other follows.",
+  "bands": [
+    [10.0, "critical"],
+    [9.0, "critical"],
+    [8.9, "high"],
+    [7.0, "high"],
+    [6.9, "medium"],
+    [4.0, "medium"],
+    [3.9, "low"],
+    [0.1, "low"],
+    [0.0, "info"]
+  ],
+  "decide": [
+    {
+      "name": "ransomware on a KEV entry",
+      "signals": {"in_kev": true, "known_ransomware": true, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Act",
+      "rule": "ransomware"
+    },
+    {
+      "name": "ransomware without the KEV flag",
+      "signals": {"in_kev": false, "known_ransomware": true, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Act",
+      "rule": "ransomware"
+    },
+    {
+      "name": "KEV, ransomware flag false",
+      "signals": {"in_kev": true, "known_ransomware": false, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Act",
+      "rule": "kev-active-exploitation"
+    },
+    {
+      "name": "KEV, ransomware flag null",
+      "signals": {"in_kev": true, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Act",
+      "rule": "kev-active-exploitation"
+    },
+    {
+      "name": "KEV outranks a public exploit with high EPSS",
+      "signals": {"in_kev": true, "known_ransomware": null, "exploit_public": true, "epss_probability": 0.9, "epss_percentile": 0.99, "severity": "critical"},
+      "decision": "Act",
+      "rule": "kev-active-exploitation"
+    },
+    {
+      "name": "a false ransomware flag is no signal",
+      "signals": {"in_kev": false, "known_ransomware": false, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "a null ransomware flag is no signal",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "public exploit, EPSS probability at the high cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": true, "epss_probability": 0.5, "epss_percentile": null, "severity": "low"},
+      "decision": "Act",
+      "rule": "public-exploit+high-epss"
+    },
+    {
+      "name": "public exploit, EPSS percentile at the high cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": true, "epss_probability": 0.49, "epss_percentile": 0.95, "severity": "low"},
+      "decision": "Act",
+      "rule": "public-exploit+high-epss"
+    },
+    {
+      "name": "public exploit, EPSS just below both high cuts",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": true, "epss_probability": 0.49, "epss_percentile": 0.94, "severity": "low"},
+      "decision": "Attend",
+      "rule": "public-exploit"
+    },
+    {
+      "name": "public exploit, no EPSS score",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": true, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Attend",
+      "rule": "public-exploit"
+    },
+    {
+      "name": "EPSS probability at the high cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.5, "epss_percentile": 0.5, "severity": "low"},
+      "decision": "Attend",
+      "rule": "high-epss"
+    },
+    {
+      "name": "EPSS percentile at the high cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.0, "epss_percentile": 0.95, "severity": "low"},
+      "decision": "Attend",
+      "rule": "high-epss"
+    },
+    {
+      "name": "EPSS percentile at the high cut, no probability",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": 0.95, "severity": "low"},
+      "decision": "Attend",
+      "rule": "high-epss"
+    },
+    {
+      "name": "EPSS probability just below the high cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.49, "epss_percentile": 0.94, "severity": "low"},
+      "decision": "Track*",
+      "rule": "elevated-epss"
+    },
+    {
+      "name": "EPSS probability at the watch cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.1, "epss_percentile": 0.5, "severity": "low"},
+      "decision": "Track*",
+      "rule": "elevated-epss"
+    },
+    {
+      "name": "elevated EPSS is named before a high severity",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.1, "epss_percentile": null, "severity": "critical"},
+      "decision": "Track*",
+      "rule": "elevated-epss"
+    },
+    {
+      "name": "EPSS just below every cut",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.09, "epss_percentile": 0.94, "severity": "low"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "severity critical, no exploitation signal",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.01, "epss_percentile": 0.2, "severity": "critical"},
+      "decision": "Track*",
+      "rule": "high-severity-no-exploitation"
+    },
+    {
+      "name": "severity high",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "high"},
+      "decision": "Track*",
+      "rule": "high-severity-no-exploitation"
+    },
+    {
+      "name": "severity medium",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "medium"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "severity low",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "severity info",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "info"},
+      "decision": "Track",
+      "rule": "baseline"
+    },
+    {
+      "name": "no severity at all",
+      "signals": {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": null},
+      "decision": "Track",
+      "rule": "baseline"
+    }
+  ],
+  "reduce": [
+    {
+      "name": "no CVE",
+      "items": [],
+      "decision": "Track",
+      "rule": "no-cves",
+      "driving_cve": null
+    },
+    {
+      "name": "one quiet CVE is named, not no-cves",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}]
+      ],
+      "decision": "Track",
+      "rule": "baseline",
+      "driving_cve": "CVE-2024-0001"
+    },
+    {
+      "name": "all Track: the first keeps the verdict",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}],
+        ["CVE-2024-0002", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.01, "epss_percentile": 0.1, "severity": "medium"}]
+      ],
+      "decision": "Track",
+      "rule": "baseline",
+      "driving_cve": "CVE-2024-0001"
+    },
+    {
+      "name": "the most urgent decides, wherever it is listed",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}],
+        ["CVE-2024-0002", {"in_kev": false, "known_ransomware": null, "exploit_public": true, "epss_probability": 0.2, "epss_percentile": 0.5, "severity": "high"}],
+        ["CVE-2024-0003", {"in_kev": true, "known_ransomware": false, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "medium"}],
+        ["CVE-2024-0004", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.3, "epss_percentile": 0.6, "severity": "low"}]
+      ],
+      "decision": "Act",
+      "rule": "kev-active-exploitation",
+      "driving_cve": "CVE-2024-0003"
+    },
+    {
+      "name": "a tie on Act goes to the first, even by a rule lower in the table",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": true, "known_ransomware": false, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}],
+        ["CVE-2024-0002", {"in_kev": true, "known_ransomware": true, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}]
+      ],
+      "decision": "Act",
+      "rule": "kev-active-exploitation",
+      "driving_cve": "CVE-2024-0001"
+    },
+    {
+      "name": "the same tie, listed the other way round",
+      "items": [
+        ["CVE-2024-0002", {"in_kev": true, "known_ransomware": true, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}],
+        ["CVE-2024-0001", {"in_kev": true, "known_ransomware": false, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "low"}]
+      ],
+      "decision": "Act",
+      "rule": "ransomware",
+      "driving_cve": "CVE-2024-0002"
+    },
+    {
+      "name": "a tie on Track* goes to the first",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": null, "epss_percentile": null, "severity": "high"}],
+        ["CVE-2024-0002", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.2, "epss_percentile": 0.5, "severity": "low"}]
+      ],
+      "decision": "Track*",
+      "rule": "high-severity-no-exploitation",
+      "driving_cve": "CVE-2024-0001"
+    },
+    {
+      "name": "Attend outranks Track*",
+      "items": [
+        ["CVE-2024-0001", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.2, "epss_percentile": 0.5, "severity": "critical"}],
+        ["CVE-2024-0002", {"in_kev": false, "known_ransomware": null, "exploit_public": false, "epss_probability": 0.6, "epss_percentile": 0.9, "severity": "low"}]
+      ],
+      "decision": "Attend",
+      "rule": "high-epss",
+      "driving_cve": "CVE-2024-0002"
+    }
+  ],
+  "runs": [
+    {
+      "name": "NVD record without a v3 score, model wrote critical",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": null, "severity": "critical", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Track", "rule": "baseline", "driving_cve": "CVE-2024-0001", "basis": "evidence", "unverified_signals": []},
+      "link": "consistent"
+    },
+    {
+      "name": "v3 score in a lower band than the model wrote",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 6.5, "severity": "high", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Track", "rule": "baseline", "driving_cve": "CVE-2024-0001", "basis": "evidence", "unverified_signals": []},
+      "link": "consistent"
+    },
+    {
+      "name": "v3 score in a higher band than the model wrote",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 8.1, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Track*", "rule": "high-severity-no-exploitation", "driving_cve": "CVE-2024-0001", "basis": "evidence", "unverified_signals": []},
+      "link": "consistent"
+    },
+    {
+      "name": "no NVD record: the severity is the report's, and named",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": null, "severity": "high", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "silent": {"CVE-2024-0001": ["severity"]},
+      "ssvc": {"decision": "Track*", "rule": "high-severity-no-exploitation", "driving_cve": "CVE-2024-0001", "basis": "mixed", "unverified_signals": ["CVE-2024-0001:severity"]},
+      "link": "consistent"
+    },
+    {
+      "name": "KEV never answered: mixed basis, the severity still banded from the score",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 8.1, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "silent": {"CVE-2024-0001": ["kev"]},
+      "ssvc": {"decision": "Track*", "rule": "high-severity-no-exploitation", "driving_cve": "CVE-2024-0001", "basis": "mixed", "unverified_signals": ["CVE-2024-0001:kev"]},
+      "link": "consistent"
+    },
+    {
+      "name": "no feed answered: every signal is the report's",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 9.8, "severity": "critical", "exploits_public": true, "in_kev_catalog": true, "known_ransomware_use": true, "epss_probability": 0.9, "epss_percentile": 0.99}
+      ],
+      "silent": {"CVE-2024-0001": ["kev", "exploit", "epss", "severity"]},
+      "ssvc": {"decision": "Act", "rule": "ransomware", "driving_cve": "CVE-2024-0001", "basis": "mixed", "unverified_signals": ["CVE-2024-0001:kev", "CVE-2024-0001:exploit", "CVE-2024-0001:epss", "CVE-2024-0001:severity"]},
+      "link": "consistent"
+    },
+    {
+      "name": "no trajectory: the severity is the report's",
+      "trajectory": false,
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": null, "severity": "critical", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Track*", "rule": "high-severity-no-exploitation", "driving_cve": "CVE-2024-0001", "basis": "report", "unverified_signals": []},
+      "link": "consistent"
+    },
+    {
+      "name": "a KEV CVE the report leaves out drives the verdict",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "omitted": [
+        {"cve_id": "CVE-2024-0009", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": true, "known_ransomware_use": false, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Act", "rule": "kev-active-exploitation", "driving_cve": "CVE-2024-0009", "basis": "evidence", "unverified_signals": []},
+      "link": "undetermined"
+    },
+    {
+      "name": "an omitted CVE with a public exploit drives Attend",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 9.8, "severity": "critical", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "omitted": [
+        {"cve_id": "CVE-2024-0009", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": true, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Attend", "rule": "public-exploit", "driving_cve": "CVE-2024-0009", "basis": "evidence", "unverified_signals": []},
+      "link": "undetermined"
+    },
+    {
+      "name": "an omitted CVE with elevated EPSS drives Track* over a Track report",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "omitted": [
+        {"cve_id": "CVE-2024-0009", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.2, "epss_percentile": 0.5}
+      ],
+      "ssvc": {"decision": "Track*", "rule": "elevated-epss", "driving_cve": "CVE-2024-0009", "basis": "evidence", "unverified_signals": []},
+      "link": "undetermined"
+    },
+    {
+      "name": "an omitted CVE with nothing but a high CVSS does not count",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "omitted": [
+        {"cve_id": "CVE-2024-0009", "cvss_v3_score": 9.8, "severity": "critical", "exploits_public": false, "in_kev_catalog": false, "known_ransomware_use": null, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Track", "rule": "baseline", "driving_cve": "CVE-2024-0001", "basis": "evidence", "unverified_signals": []},
+      "link": "consistent"
+    },
+    {
+      "name": "an omitted CVE as urgent as a listed one does not take the verdict",
+      "cves": [
+        {"cve_id": "CVE-2024-0001", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": true, "known_ransomware_use": false, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "omitted": [
+        {"cve_id": "CVE-2024-0009", "cvss_v3_score": 5.0, "severity": "medium", "exploits_public": false, "in_kev_catalog": true, "known_ransomware_use": true, "epss_probability": 0.02, "epss_percentile": 0.4}
+      ],
+      "ssvc": {"decision": "Act", "rule": "kev-active-exploitation", "driving_cve": "CVE-2024-0001", "basis": "evidence", "unverified_signals": []},
+      "link": "consistent"
+    }
+  ]
+}

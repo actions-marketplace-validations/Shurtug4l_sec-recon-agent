@@ -11,26 +11,30 @@ on:
       - ".github/workflows/deploy-demo.yml"
   workflow_dispatch:
 
-# Least privilege for the Pages deployment: read the repo, mint the OIDC token
-# deploy-pages verifies, and write the Pages site. Nothing else.
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+# Nothing by default; each job below declares what it needs.
+permissions: {}
 
 # One Pages deployment at a time; a newer push supersedes an in-flight one.
 concurrency:
   group: pages
   cancel-in-progress: true
 
+# Two jobs, the layout GitHub documents for Pages. deploy-pages reads the run's
+# artifact list once and does not retry: in a single job it ran right after the
+# upload and, on 2026-11-30, found 0 artifacts on three of five fresh runs. A
+# separate deploy job starts after the build job has finished, and re-running
+# it alone does not upload a second "github-pages" artifact into the same run.
 jobs:
-  build-and-deploy:
-    name: build + deploy demo
+  build:
+    name: build demo
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    # The job that runs npm ci and the build can neither write the Pages site
+    # nor mint the OIDC token the deployment is verified with. pages: read is
+    # for configure-pages, which only reads the site here.
+    permissions:
+      contents: read
+      pages: read
 
     defaults:
       run:
@@ -69,5 +73,20 @@ jobs:
         with:
           path: frontend/out
 
+  deploy:
+    name: deploy demo
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # No checkout here: write the Pages site and mint the OIDC token
+    # deploy-pages verifies. Nothing else.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v5

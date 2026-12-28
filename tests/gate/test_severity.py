@@ -64,6 +64,12 @@ class TestDegenerateTokens:
     def test_unusable_tokens(self, token: str | None) -> None:
         assert severity_from_token(token) == (None, None)
 
+    @pytest.mark.parametrize("token", ["sNaN", "-sNaN", "NaN", "Infinity", "1e999999"])
+    def test_non_finite_scores_are_none_not_a_crash(self, token: str) -> None:
+        # Decimal accepts these spellings; float() raises ValueError on a
+        # signaling NaN, and one advisory must not take the whole gate down.
+        assert severity_from_token(token) == (None, None)
+
 
 class TestBandEdges:
     @pytest.mark.parametrize(

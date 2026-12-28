@@ -1,7 +1,10 @@
-"""Shared NVD HTTP utilities. Used by both cve_lookup and cve_semantic_search."""
+"""Shared NVD client: the rate-limited GET (cve_lookup, patch_lookup, the seed
+pipeline) and the one reader of a CVE 2.0 record (cve_lookup, patch_lookup)."""
 
 import asyncio
+import re
 from collections import deque
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -15,16 +18,28 @@ from tenacity import (
 
 from sec_recon_agent.config import settings
 from sec_recon_agent.mcp_server.errors import (
+    CveNotFoundError,
+    MalformedNvdPayloadError,
     NvdConnectionError,
     NvdRateLimitError,
     NvdServerError,
 )
+from sec_recon_agent.mcp_server.models import (
+    CPE_MAX_CHARS,
+    CPE_PATTERN,
+    CVE_CPES_MAX,
+    NvdVulnStatus,
+)
+from sec_recon_agent.mcp_server.security import as_list, reference_urls
 
 log = structlog.get_logger()
 
 NVD_BASE_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 USER_AGENT = "sec-recon-agent/0.1"
 HTTP_TIMEOUT_SECONDS = 15.0
+MAX_REFERENCES_RETURNED = 20
+
+_CPE_RE = re.compile(CPE_PATTERN)
 
 
 class NvdRateLimiter:
@@ -109,3 +124,84 @@ async def nvd_get(
         raise NvdServerError(f"NVD returned client error {resp.status_code}")
     payload: dict[str, Any] = resp.json()
     return payload
+
+
+def parse_cve_envelope(payload: dict[str, Any], cve_id: str) -> dict[str, Any]:
+    """The `cve` object of NVD's answer to a `cveId` query.
+
+    Raises CveNotFoundError when NVD lists no record, MalformedNvdPayloadError
+    when the record has no `cve` object or carries another id than the one
+    asked: a tool result is never the asked id stamped onto someone else's
+    record. The message names the asked id only; the returned one is upstream
+    text.
+    """
+    vulns = payload.get("vulnerabilities") or []
+    if not vulns:
+        raise CveNotFoundError(cve_id)
+    first = vulns[0] if isinstance(vulns, list) else None
+    cve = first.get("cve") if isinstance(first, dict) else None
+    if not isinstance(cve, dict):
+        raise MalformedNvdPayloadError(f"NVD payload missing 'cve' object for {cve_id}")
+    if cve.get("id") != cve_id:
+        raise MalformedNvdPayloadError(f"NVD returned a record that is not {cve_id}")
+    return cve
+
+
+def extract_vuln_status(cve: dict[str, Any]) -> NvdVulnStatus | None:
+    status = cve.get("vulnStatus")
+    return NvdVulnStatus(status) if isinstance(status, str) and status in NvdVulnStatus else None
+
+
+def _cpe_container(value: object, strict_for: str | None) -> list[Any]:
+    if strict_for is not None and value is not None and not isinstance(value, list):
+        raise MalformedNvdPayloadError(
+            f"NVD record for {strict_for} carries a CPE configuration that is not a list"
+        )
+    return as_list(value)
+
+
+def iter_cpe_matches(
+    cve: dict[str, Any], *, strict_for: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """Every `cpeMatch` object under configurations -> nodes, in NVD's order.
+
+    A `configurations`, `nodes` or `cpeMatch` that is present and not a list
+    is skipped by default: cve_lookup lists CPEs as a side value. With
+    `strict_for` (the asked CVE id) it raises MalformedNvdPayloadError naming
+    that id only: patch_lookup reads the fix from these, and a skipped
+    container would read as "NVD declares no fix".
+    """
+    for config in _cpe_container(cve.get("configurations"), strict_for):
+        if not isinstance(config, dict):
+            continue
+        for node in _cpe_container(config.get("nodes"), strict_for):
+            if not isinstance(node, dict):
+                continue
+            for match in _cpe_container(node.get("cpeMatch"), strict_for):
+                if isinstance(match, dict):
+                    yield match
+
+
+def whole_cpe(value: object) -> str | None:
+    """The value when it is a whole CPE 2.3 formatted string within the length
+    cap, else None. Never truncated: a cut CPE names another product."""
+    if isinstance(value, str) and len(value) <= CPE_MAX_CHARS and _CPE_RE.fullmatch(value):
+        return value
+    return None
+
+
+def extract_cpes(cve: dict[str, Any]) -> list[str]:
+    cpes: list[str] = []
+    for match in iter_cpe_matches(cve):
+        cpe = whole_cpe(match.get("criteria"))
+        if cpe is not None and cpe not in cpes:
+            cpes.append(cpe)
+    return cpes[:CVE_CPES_MAX]
+
+
+def extract_references(cve: dict[str, Any]) -> list[str]:
+    """Advisory URLs the NVD record lists, deduplicated in NVD's order. The
+    result model binds them to HttpUrl, so only a string that already
+    validates as an http(s) URL is kept: one malformed entry must not fail
+    the whole result with an error that echoes it."""
+    return reference_urls(cve.get("references"), MAX_REFERENCES_RETURNED)

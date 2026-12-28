@@ -11,7 +11,39 @@ inputs:
   sbom-path:
     description: >-
       Path to the SBOM to scan (CycloneDX 1.x JSON, SPDX 2.x JSON, or
-      requirements.txt), relative to the workspace.
+      requirements.txt), relative to the workspace. Read as a path even
+      when spelled like an option; only a lone "-" means standard input.
+      The gate reads up to 10,000 deduplicated components, nested
+      CycloneDX components included, and exits 2 above that: it never
+      scans a prefix. It also exits 2 when the document listed anything
+      (components, rejected entries, set-aside nodes) and nothing could be
+      scanned, for example an image SBOM made only of deb, apk or rpm
+      packages, or a document holding only its root. The only input that
+      passes with nothing scanned is a CycloneDX or SPDX document that
+      lists nothing at all; a requirements.txt with no requirement line
+      exits 2. The document root (CycloneDX metadata.component, the one
+      SPDX package the document describes) is the project under
+      examination: always set aside and counted, never looked up, whatever
+      purl or version it carries. An SPDX document that describes several
+      elements, or whose described id is carried by more than one package,
+      has no root: a described package stays a component unless it has no
+      version and no purl the gate looks up, or its purpose sets it aside
+      as below. Other nodes that are not dependencies are set
+      aside and counted too: a CycloneDX file or operating-system node, an
+      application node without a version, an SPDX package whose purpose is
+      FILE, OPERATING-SYSTEM or CONTAINER, and an SPDX APPLICATION package
+      without a version; one of these stays a component only when it
+      carries a purl in an ecosystem the gate looks up (pypi, npm, golang,
+      maven, cargo, nuget, gem). An entry that is not an object or has no
+      name is counted as rejected. A document carrying
+      both CycloneDX and SPDX markers exits 2. In a requirements.txt only
+      `name==version` pins are scanned; any other specifier is skipped as
+      no_version. Lines that may hide dependencies (-r, -e with any target
+      including "-e .", URLs, paths) are counted as rejected; lines made
+      only of index and binary options or -c constraints are ignored.
+      `uv export` writes "-e ." for the project itself: export with
+      `uv export --no-emit-project` to avoid that gap (in a uv workspace,
+      `--no-emit-workspace`).
     required: true
   fail-on:
     description: >-
@@ -21,8 +53,14 @@ inputs:
     default: "act"
   strict:
     description: >-
-      Fail the gate on enrichment coverage gaps (feed errors), not only on
-      findings.
+      Also fail the gate (exit 1) on any coverage gap: a component that was
+      not scanned (no version, no ecosystem, unsupported ecosystem, a purl
+      that names no OSV package, a failed OSV lookup), an SBOM entry the
+      parser rejected, a component whose advisory list OSV truncated, or a
+      finding whose EPSS or exploit feed errored. Without it a partially
+      scanned SBOM passes: gaps are named in the summary line and the
+      report but do not change the exit code. Must be true or false, in
+      any letter case; any other value stops the step with exit 2.
     required: false
     default: "false"
   artifact-uri:
@@ -56,7 +94,18 @@ outputs:
     description: "pass or fail (the policy verdict; infra failures fail the step directly)."
     value: ${{ steps.gate.outputs.verdict }}
   exit-code:
-    description: "Raw gate exit code: 0 pass, 1 policy fail, 2 infrastructure failure."
+    description: >-
+      Gate exit code. 0: passed. 1: policy failure (a finding at or above
+      fail-on, or a coverage gap under strict). 2: the gate could not run
+      (unreadable or unusable SBOM, more than 10,000 components, a document
+      that listed something of which nothing was eligible for a lookup,
+      OSV refusing every lookup per package, KEV catalog unreachable, OSV
+      unreachable: 20 availability failures in a row, or every lookup
+      failed and at least one for availability reasons, an invalid strict
+      input, or an unexpected error). Always one of 0, 1, 2: a 0 or 1 that left
+      no report file, and any other code the CLI process ends with (a kill
+      signal, a missing binary), are reported as 2, because the gate
+      reached no verdict.
     value: ${{ steps.gate.outputs.exit-code }}
   report-path:
     description: "Path to the full GateReport JSON."
@@ -74,10 +123,24 @@ runs:
   using: "composite"
   steps:
     - name: Install uv
-      # Exact pin: setup-uv publishes no floating v8 major alias (v7 was the
-      # last major with one); Dependabot keeps it current.
-      uses: astral-sh/setup-uv@v8.3.2
+      # Pinned to a commit SHA: a tag can be moved, and this step runs in
+      # every consumer's CI. Dependabot bumps the SHA and the version comment.
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      env:
+        # For any uv the setup action may start; see the install step below.
+        # What the setup action reads itself is settled by the two inputs
+        # that follow.
+        UV_NO_CONFIG: "1"
       with:
+        # The setup action looks for uv.toml and pyproject.toml in its
+        # working directory, which defaults to the workspace: the checkout of
+        # the repository under scan. It looks in this action's own directory
+        # instead, whatever it reads there.
+        working-directory: ${{ github.action_path }}
+        # An exact version, fixed here on purpose and bumped by hand: it is
+        # the uv every consumer runs. Without this input the setup action
+        # takes `required-version` from those files.
+        version: "0.13.10"
         # No cache: the cache-dependency-glob would have to resolve inside
         # the consumer's workspace, where this action's uv.lock does not
         # exist. A cold uv install of the gate is fast enough not to earn
@@ -86,26 +149,58 @@ runs:
 
     - name: Install sec-recon-agent from the action ref
       shell: bash
+      # Not the workspace, which is the checkout of the repository under
+      # scan: nothing in the script is relative to the current directory.
+      working-directory: ${{ github.action_path }}
       env:
         PYTHON_VERSION: ${{ inputs.python-version }}
         ACTION_PATH: ${{ github.action_path }}
+        # uv reads uv.toml and the [tool.uv] table of a pyproject.toml from
+        # the current directory. When this step ran in the workspace, a file
+        # committed there chose the package index, and with it the build
+        # backend the last line below then fetched and ran: code execution in
+        # the gate's environment before the gate starts. No configuration file is
+        # read, wherever the step runs; every option uv needs is on the
+        # command lines.
+        UV_NO_CONFIG: "1"
+        # No cache either: a UV_CACHE_DIR exported earlier in the job cannot
+        # hand uv a prepared wheel. A step's env outranks $GITHUB_ENV.
+        UV_NO_CACHE: "1"
+        # Empty is unset to Python: a job-level PYTHONPATH that points at the
+        # workspace must not reach an interpreter uv starts for the build.
+        PYTHONPATH: ""
       # Dependencies install from the action ref's own uv.lock, hash-verified,
       # and the package itself goes in with --no-deps. Pinning the action then
-      # pins the whole tree, not only the gate's code: an unlocked
+      # pins the gate's code and every runtime dependency: an unlocked
       # `uv pip install "$ACTION_PATH"` re-resolved on every run, so an
       # upstream major (mcp 2.0 dropping FastMCP) broke every consumer of an
       # already-released tag, and a hijacked transitive release would have
-      # executed in their CI unreviewed. Residual: the build backend is still
-      # fetched unhashed by build isolation.
+      # executed in their CI unreviewed. The build backend comes from the
+      # same lock: the `build` dependency group pins hatchling, it is
+      # installed with --require-hashes like the runtime tree, and the
+      # package is built with --no-build-isolation so that uv uses that
+      # hatchling and resolves nothing at install time. Not pinned by the
+      # action ref: the patch release of the interpreter `uv python install`
+      # picks.
       run: |
         venv="$RUNNER_TEMP/sec-recon-gate-venv"
         reqs="$RUNNER_TEMP/sec-recon-gate-requirements.txt"
+        build_reqs="$RUNNER_TEMP/sec-recon-gate-build-requirements.txt"
         uv python install "$PYTHON_VERSION"
-        uv venv --python "$PYTHON_VERSION" "$venv"
+        # --no-project: the venv's interpreter is the python-version input,
+        # and no pyproject.toml in the current directory has a say in it.
+        # --clear: a second use of the action in one job finds the first
+        # one's venv, and uv refuses to create over it without the flag.
+        uv venv --no-project --clear --python "$PYTHON_VERSION" "$venv"
         uv export --project "$ACTION_PATH" --frozen --no-dev --no-emit-project \
           --output-file "$reqs" > /dev/null
         uv pip install --python "$venv/bin/python" --require-hashes -r "$reqs"
-        uv pip install --python "$venv/bin/python" --no-deps "$ACTION_PATH"
+        uv export --project "$ACTION_PATH" --frozen --only-group build --no-emit-project \
+          --output-file "$build_reqs" > /dev/null
+        uv pip install --python "$venv/bin/python" --require-hashes -r "$build_reqs"
+        # --offline: the build needs nothing from the index, and a change
+        # that made it need something fails here instead of fetching it.
+        uv pip install --python "$venv/bin/python" --no-deps --no-build-isolation --offline "$ACTION_PATH"
 
     - name: Run the gate
       id: gate
@@ -120,14 +215,62 @@ runs:
         set +e
         out="$RUNNER_TEMP/sec-recon-gate"
         mkdir -p "$out"
-        args=("$SBOM_PATH" --fail-on "$FAIL_ON"
+        # A second use of the action in one job must not find the first
+        # run's files: the check below reads "report present" as "the gate
+        # reached a verdict".
+        rm -f "$out/gate-report.json" "$out/gate.sarif" "$out/gate.vex.json"
+        # YAML `strict: True` arrives here as "True". Anything that is
+        # neither true nor false stops the step: a job that asked for strict
+        # must not run without it on a guessed reading of the input.
+        strict="$(printf '%s' "$STRICT" | tr '[:upper:]' '[:lower:]')"
+        if [ "$strict" != "true" ] && [ "$strict" != "false" ]; then
+          echo "sec-recon-gate: the strict input must be true or false" >&2
+          { echo "exit-code=2"; echo "verdict=fail"; } >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
+        # This step stays in the workspace, the checkout of the repository
+        # under scan: sbom-path is relative to it. The gate takes a KEV or
+        # ExploitDB cache as fresh on its mtime, so the caches go in a
+        # directory this invocation creates, outside the workspace and under
+        # a name nobody could prepare: the gate reads only what it downloaded
+        # itself. Not a file the scanned repository committed, and nothing
+        # that was already in $RUNNER_TEMP (the runner empties it for each
+        # job, except what its user cannot delete).
+        # Set here, so a CHROMA_PERSIST_DIR on the calling step is overridden.
+        if ! cache="$(mktemp -d "$RUNNER_TEMP/sec-recon-gate-cache.XXXXXX")"; then
+          echo "sec-recon-gate: could not create the feed cache directory" >&2
+          { echo "exit-code=2"; echo "verdict=fail"; } >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
+        export CHROMA_PERSIST_DIR="$cache/cve_index"
+        args=(--fail-on "$FAIL_ON"
               --report "$out/gate-report.json"
               --sarif "$out/gate.sarif"
               --openvex "$out/gate.vex.json")
-        if [ "$STRICT" = "true" ]; then args+=(--strict); fi
+        if [ "$strict" = "true" ]; then args+=(--strict); fi
         if [ -n "$ARTIFACT_URI" ]; then args+=(--artifact-uri "$ARTIFACT_URI"); fi
-        "$RUNNER_TEMP/sec-recon-gate-venv/bin/sec-recon-gate" "${args[@]}"
+        # `--` ends the options, and the path comes last: it is read as a
+        # path even when spelled like an option (`sbom-path: --help` would
+        # otherwise print the help and exit 0).
+        args+=(-- "$SBOM_PATH")
+        # -I, isolated mode: the interpreter ignores PYTHONPATH and every
+        # other PYTHON* variable and keeps the current directory off sys.path.
+        # A job-level PYTHONPATH that points at the workspace is common in
+        # Python repositories; with the console script it let a committed
+        # sitecustomize.py run here and write the verdict itself.
+        "$RUNNER_TEMP/sec-recon-gate-venv/bin/python" -I -m sec_recon_agent.gate.cli "${args[@]}"
         code=$?
+        # The contract is 0 / 1 / 2. A pass and a policy failure both write
+        # the report before exiting, so a 0 or a 1 with no report is not a
+        # verdict: the CLI did something other than gating, or the
+        # interpreter died before it could judge anything. Any other code is
+        # a kill signal or a missing binary. All of these are "the gate
+        # could not run": 2.
+        case "$code" in
+          0|1) [ -f "$out/gate-report.json" ] || code=2 ;;
+          2) ;;
+          *) code=2 ;;
+        esac
         {
           echo "exit-code=$code"
           if [ "$code" -eq 0 ]; then echo "verdict=pass"; else echo "verdict=fail"; fi
@@ -144,7 +287,7 @@ runs:
 
     - name: Upload SARIF to code scanning
       if: ${{ inputs.upload-sarif == 'true' }}
-      uses: github/codeql-action/upload-sarif@v4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: ${{ steps.gate.outputs.sarif-path }}
         category: ${{ inputs.sarif-category }}

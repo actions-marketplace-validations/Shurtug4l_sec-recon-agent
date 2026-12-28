@@ -3,13 +3,14 @@
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import AfterValidator, BaseModel, Field, HttpUrl
 
-from sec_recon_agent.mcp_server.models import AttackTechnique
+from sec_recon_agent.mcp_server.models import AttackTechnique, ascii_only
 
 CveIdStr = Annotated[
     str,
     Field(pattern=r"^CVE-\d{4}-\d{4,}$", examples=["CVE-2021-41773"]),
+    AfterValidator(ascii_only),
 ]
 
 
@@ -175,11 +176,16 @@ class GroundingClaimStatus(StrEnum):
     UNVERIFIABLE = "unverifiable"
 
 
+# Longest GroundingClaim.subject: the verifier cuts to it and the exporters
+# match against it, so a CVE id longer than the cap still meets its finding.
+GROUNDING_SUBJECT_MAX = 40
+
+
 class GroundingClaim(BaseModel):
     """One non-supported claim surfaced by the grounding verifier."""
 
     subject: str = Field(
-        max_length=40,
+        max_length=GROUNDING_SUBJECT_MAX,
         description='What the claim is about: a CVE id, an ATT&CK technique id, or "report".',
     )
     field: str = Field(

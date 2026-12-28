@@ -54,7 +54,9 @@ def severity_from_token(token: str | None) -> tuple[Severity | None, float | Non
         return (None, None)
     try:
         score = _base_score(token.strip())
-    except CVSSError:
+    except (CVSSError, ValueError):
+        # ValueError: float() on a score Decimal accepts but cannot convert
+        # (a signaling NaN).
         return (None, None)
     if score is None:
         return (None, None)

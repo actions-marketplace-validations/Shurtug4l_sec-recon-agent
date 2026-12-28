@@ -9,7 +9,7 @@
 # repo (the python and node base images). The pin is exact and matches the uv
 # that writes uv.lock.
 # ============================================================================
-FROM ghcr.io/astral-sh/uv:0.12.21 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 # ============================================================================
 # Builder stage: install dependencies into a virtualenv using uv.
@@ -49,7 +49,12 @@ FROM python:3.14-slim AS runtime
 # built from, even when fixes are already in the Debian archive. Picks up
 # glibc / systemd / libcap2 / sed patches that `docker scout` flags.
 # curl is needed for the healthcheck; everything else lives in the venv.
-RUN apt-get update \
+# OS_PATCH_EPOCH (CI passes the ISO week) is part of this layer's cache key:
+# without it a cached build reuses the upgrade layer until the base tag is
+# republished, and ships patches Debian already published.
+ARG OS_PATCH_EPOCH=unset
+RUN echo "OS patch epoch: ${OS_PATCH_EPOCH}" \
+    && apt-get update \
     && apt-get -y upgrade \
     && apt-get install -y --no-install-recommends curl \
     && apt-get clean \

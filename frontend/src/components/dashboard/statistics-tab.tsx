@@ -116,7 +116,7 @@ export function StatisticsTab({ entries }: { entries: HistoryEntry[] }) {
             <CardTitle className="text-base">Tool call counts</CardTitle>
             <p className="text-[11px] text-muted-foreground">
               Counted by matching tool names in each report&apos;s reasoning chain (the
-              agent&apos;s self-reported audit log), not from server-side telemetry. Exact
+              model&apos;s own account of its tool calls), not from server-side telemetry. Exact
               per-call data lives in the OpenTelemetry traces (observability tab).
             </p>
           </CardHeader>

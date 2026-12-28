@@ -14,6 +14,7 @@ The API is unauthenticated, low-rate. Queries are single-shot per CVE
 upstream; current per-CVE payload is < 1 KB.
 """
 
+import re
 from typing import Any
 
 import httpx
@@ -24,7 +25,8 @@ from sec_recon_agent.mcp_server.errors import (
     EpssRequestError,
     MalformedEpssPayloadError,
 )
-from sec_recon_agent.mcp_server.models import CveIdStr, EpssScore, EpssStatus
+from sec_recon_agent.mcp_server.models import ISO_DATE_PATTERN, CveIdStr, EpssScore, EpssStatus
+from sec_recon_agent.mcp_server.security import number_in_range, whole_identifier
 from sec_recon_agent.observability import get_tracer
 
 log = structlog.get_logger()
@@ -35,18 +37,26 @@ EPSS_TRUSTED_HOST = "api.first.org"
 EPSS_TIMEOUT_SECONDS = 15.0
 EPSS_MAX_BYTES = 4 * 1024 * 1024
 
+_ISO_DATE_RE = re.compile(ISO_DATE_PATTERN)
+
+
+# Another CVE id, bounded in length: the one upstream string the mismatch log
+# carries as is.
+_CVE_SHAPE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
+
 
 def _coerce_score(value: Any) -> float | None:
-    """EPSS payload encodes numbers as strings (e.g. '0.94521'). Be liberal."""
-    if value is None:
-        return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    if parsed < 0.0 or parsed > 1.0:
-        return None
-    return parsed
+    """EPSS payload encodes numbers as strings (e.g. '0.94521'). Be liberal
+    about the encoding, not about the value: a number in [0, 1] or None."""
+    return number_in_range(value, 0.0, 1.0)
+
+
+def _loggable_id(value: object) -> str:
+    """What a log line may say about the `cve` an entry returned: another CVE
+    id as is, anything else by its type. Upstream text is never logged raw."""
+    if isinstance(value, str):
+        return value if _CVE_SHAPE_RE.fullmatch(value) else "<str, not a CVE id>"
+    return f"<{type(value).__name__}>"
 
 
 @declared_tool()
@@ -129,28 +139,38 @@ async def epss_score(cve_id: CveIdStr) -> EpssScore:
         # but the datum is not usable for the requested CVE. That is an upstream
         # data-quality problem, NOT "CVE absent from EPSS" -- flag it honestly so
         # the report's signal_coverage can mark EPSS as errored rather than clean.
+        # An entry that names no CVE at all (missing, null, not a string) is
+        # the same case: a FOUND status is read as proof that the asked id
+        # exists, so only an entry carrying that id may yield one.
         returned_cve = entry.get("cve")
-        if isinstance(returned_cve, str) and returned_cve != cve_id:
-            log.warning(
-                "epss_cve_mismatch",
-                requested=cve_id,
-                returned=returned_cve,
-            )
+        if returned_cve != cve_id:
+            log.warning("epss_cve_mismatch", requested=cve_id, returned=_loggable_id(returned_cve))
             span.set_attribute("tool.success", True)
             span.set_attribute("epss.status", EpssStatus.UPSTREAM_ERROR.value)
             return EpssScore(cve_id=cve_id, status=EpssStatus.UPSTREAM_ERROR)
 
-        probability = _coerce_score(entry.get("epss"))
-        percentile = _coerce_score(entry.get("percentile"))
-        score_date = entry.get("date") if isinstance(entry.get("date"), str) else None
+        raw_probability = entry.get("epss")
+        raw_percentile = entry.get("percentile")
+        probability = _coerce_score(raw_probability)
+        percentile = _coerce_score(raw_percentile)
+        score_date = whole_identifier(entry.get("date"), _ISO_DATE_RE)
 
         # The dataset has an entry for this exact CVE. If the probability is
         # nonetheless unusable (unparseable or out of [0, 1]), the feed misbehaved
-        # for a CVE it claims to know -- upstream_error, not not_found.
-        if probability is None:
+        # for a CVE it claims to know -- upstream_error, not not_found. The
+        # same holds for a percentile that is present and unusable: the
+        # percentile alone can make EPSS "high" (agent/ssvc.py), so read as
+        # absent it would lower the verdict under a FOUND status. An absent
+        # or null percentile is a score without a rank and stays FOUND.
+        if probability is None or (raw_percentile is not None and percentile is None):
             span.set_attribute("tool.success", True)
             span.set_attribute("epss.status", EpssStatus.UPSTREAM_ERROR.value)
-            log.warning("epss_unusable_score", cve_id=cve_id, raw=entry.get("epss"))
+            log.warning(
+                "epss_unusable_score",
+                cve_id=cve_id,
+                epss_type=type(raw_probability).__name__,
+                percentile_type=type(raw_percentile).__name__,
+            )
             return EpssScore(
                 cve_id=cve_id,
                 status=EpssStatus.UPSTREAM_ERROR,

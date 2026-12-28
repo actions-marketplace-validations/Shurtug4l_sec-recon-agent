@@ -69,11 +69,11 @@ const SSVC_LADDER: { decision: string; when: string }[] = [
 const REPORT_PARTS: { label: string; desc: string }[] = [
   {
     label: "Signal coverage",
-    desc: "A per-feed strip: found / no entry / error / not queried. Honesty about what the agent actually reached; a feed that was down is shown, never silently skipped.",
+    desc: "A per-feed strip: found / no entry / error / not queried. The model may fill it in for the feeds it called, and no code checks it; when the verdict had no tool return for a signal, the verdict itself says so.",
   },
   {
     label: "CVE cards",
-    desc: "CVSS score and vector, CISA KEV membership and due date, EPSS probability and percentile, ransomware association, and the concrete fixed version when one exists.",
+    desc: "CVSS score, CISA KEV membership and due date, EPSS probability and percentile, ransomware association and public-exploit status. The card shows no fixed version: when a tool returned one, the model is asked to cite it in the recommended action.",
   },
   {
     label: "ATT&CK techniques",
@@ -81,7 +81,7 @@ const REPORT_PARTS: { label: string; desc: string }[] = [
   },
   {
     label: "Reasoning waterfall",
-    desc: "Every Pydantic AI node with its measured duration, plus token usage and cost for the run. The reasoning chain is the audit log, not a black box.",
+    desc: "Every Pydantic AI node with its measured duration, plus token usage and cost for the run. The reasoning chain is the model's own account of its tool calls; the hash-chained audit trail is a separate server-side record.",
   },
 ];
 

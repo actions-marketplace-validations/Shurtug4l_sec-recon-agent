@@ -2,54 +2,132 @@
 
 [![backend](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-backend.yml/badge.svg)](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-backend.yml)
 [![frontend](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-frontend.yml/badge.svg)](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-frontend.yml)
-[![python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
+[![sbom-gate](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-sbom-gate.yml/badge.svg)](https://github.com/Shurtug4l/sec-recon-agent/actions/workflows/ci-sbom-gate.yml)
+[![release](https://img.shields.io/github/v/release/Shurtug4l/sec-recon-agent)](https://github.com/Shurtug4l/sec-recon-agent/releases/latest)
 [![license](https://img.shields.io/badge/license-MIT-green)](#license)
-[![scorecard](https://img.shields.io/badge/scorecard-reproducible-blue)](SCORECARD.md)
 [![live demo](https://img.shields.io/badge/demo-live-22d3ee)](https://shurtug4l.github.io/sec-recon-agent/)
 
-**An LLM vulnerability-triage agent designed the way an AI Solutions Architect would build it and an AI Security Engineer would attack it.** Built on Pydantic AI + a custom Model Context Protocol (MCP) server, behind a Next.js frontend.
+sec-recon-agent tells you how urgently a vulnerability needs fixing, and shows the evidence behind the answer. The repository ships two tools on one typed tool chain:
 
-- **Grounded** - every answer is built from live authoritative feeds (NVD, CISA KEV, FIRST EPSS, OSV.dev, Exploit-DB) through ten typed MCP tools, into a schema-bounded `TriageReport`.
-- **Deterministic where it matters** - the prioritization verdict (SSVC) is computed server-side from the signals the tools returned, read from the run's own trajectory rather than from the fields the model wrote, and stamped onto the report with its evidence basis, never LLM-guessed.
-- **Verified, not just instructed** - after every run a server-side verifier re-checks each tool-derived claim in the report against what the tools actually returned.
-- **Adversary-aware** - the untrusted-data boundary is a first-class design concern, exercised by a falsifiable 18-payload red-team battery and sealed into a hash-chained audit trail.
+- **An SBOM gate for CI.** `sec-recon-gate`, also packaged as a GitHub Action, reads an SBOM, looks up each versioned package in a supported ecosystem on OSV.dev, enriches each CVE with CISA KEV, FIRST EPSS and public-exploit signals, and returns an exit code. It runs without an LLM.
+- **A triage agent.** A Pydantic AI agent behind a Next.js UI takes a CVE ID, a product version, a fuzzy description, raw Nmap XML or an SBOM. It calls ten typed tools on a custom Model Context Protocol (MCP) server and returns a schema-validated `TriageReport`.
 
-![sec-recon-agent: a live Log4Shell triage from query to a typed TriageReport with CISA KEV, ransomware, and EPSS signals](docs/assets/demo.gif)
+Both prioritize with SSVC (Stakeholder-Specific Vulnerability Categorization, CISA's decision framework): **Act / Attend / Track\* / Track**. Code computes the verdict from what the feeds returned. In the agent it is stamped over whatever the model wrote, and a signal no feed returned falls back to the model's report and is named as unverified. The model writes the prose around the verdict.
 
-**[Try the live demo](https://shurtug4l.github.io/sec-recon-agent/)** - it replays real captured triages across the full SSVC ladder right in the browser, with a reproducible [scorecard](https://shurtug4l.github.io/sec-recon-agent/scorecard/). No API key, no setup: the runs are genuine captures, not mock data.
+![A triage report for CVE-2021-44228 (Log4Shell): the SSVC verdict Act with its rule, the grounding badge 11/11, the summary, the recommended action, per-feed signal coverage and the CVE card with KEV, ransomware and EPSS signals](docs/assets/triage_report.png)
 
-**In:** a CVE ID, a product version, a fuzzy description, raw Nmap XML, or an SBOM (a machine-readable software inventory: CycloneDX, SPDX, or requirements.txt).
-**Out:** a schema-validated `TriageReport` - severity, exploit availability, KEV / EPSS / ransomware signals, a deterministic SSVC verdict, a recommended action with the concrete fixed version when one exists, per-feed signal coverage, and the full reasoning chain.
+**[Try the live demo](https://shurtug4l.github.io/sec-recon-agent/).** It replays real captured triages across the four SSVC outcomes in the browser, with no API key and no backend.
 
-The signals are named and sourced: CISA KEV is the US government catalog of vulnerabilities confirmed exploited in the wild, EPSS is FIRST.org's estimated probability of exploitation within 30 days, CVSS is the standard 0-10 severity score. Coverage is honest: each feed is reported per triage as found, no entry, errored, or not queried - the report never papers over a feed it could not reach.
+## Gate an SBOM in CI
 
-## Architecture
+```yaml
+permissions:
+  contents: read
+  security-events: write # SARIF upload
 
-```mermaid
-flowchart LR
-    B(["Browser"]) -->|"same-origin HTTP"| FE
-    subgraph compose["docker compose - every port bound to 127.0.0.1"]
-        FE["frontend<br/>Next.js 15 - :3000"] -->|"/api/triage proxy - SSE"| API
-        API["agent-api<br/>FastAPI + Pydantic AI - :8000<br/>stamps SSVC + grounding<br/>hash-chained audit"] -->|"MCPToolset - HTTP+SSE"| MCP
-        MCP["mcp-server<br/>FastMCP - :8001<br/>10 typed tools"]
-    end
-    API -->|"LLM calls"| LLM["Anthropic API"]
-    MCP --> NVD["NVD CVE 2.0 + CPE"]
-    MCP --> KEV["CISA KEV catalog"]
-    MCP --> EPSS["FIRST EPSS"]
-    MCP --> OSV["OSV.dev"]
-    MCP --> EXPDB["Exploit-DB CSV + GitHub code search"]
-    MCP --> LOCAL["in-process: ChromaDB hybrid index<br/>ATT&CK mapping - SBOM / Nmap parsers"]
+steps:
+  - uses: actions/checkout@v7
+  - uses: anchore/sbom-action@v0.24.0
+    with: { path: ., format: cyclonedx-json, output-file: sbom.cdx.json, upload-artifact: false }
+  - uses: Shurtug4l/sec-recon-agent@v0.1.6
+    with:
+      sbom-path: sbom.cdx.json
+      fail-on: act # act | attend | track-star | never
+      # github-token: ${{ github.token }} # optional: adds GitHub exploit search (see below)
 ```
 
-Three processes, one trust design: the browser only ever sees `:3000` (no CORS opened on the backend), the Next.js route proxies the SSE stream byte-for-byte, and the agent API stamps the deterministic verdict, the grounding assessment, and the audit row after the model returns. For one named CVE, five tools fan out in parallel; `attack_mapping` runs once at the end on the union of CWE IDs; `cve_semantic_search` runs only when the input is a fuzzy description rather than a CVE ID. Every free-text vendor field crossing a tool boundary is fenced as `<UNTRUSTED_CONTENT>` before it reaches the LLM. The full sequence diagram and the field-level trust map are in [docs/design.md](docs/design.md#triage-end-to-end); the trust boundary is the subject of [docs/case_study.md](docs/case_study.md).
+The action installs the gate from its own `uv.lock` with `--require-hashes`, so pinning the action pins the gate and its dependency tree. The snippet uses the tag for readability; a tag can be moved, so pin the commit SHA for an immutable reference. In a private repository, add `actions: read` to `permissions`; without GitHub Code Security, set `upload-sarif: false` and use the `sarif-path` output. The gate accepts CycloneDX 1.x JSON, SPDX 2.x JSON and `requirements.txt` (`name==version` pins); XML and tag-value SBOMs exit `2`. It writes a JSON report, SARIF 2.1.0 for the Security tab and, when a finding carries a package identity, OpenVEX.
 
-## The verdict is deterministic
+| Exit code | Meaning |
+|---|---|
+| `0` | Passed: no finding at or above `fail-on` (default `act`). |
+| `1` | Policy failure: a finding at or above `fail-on`, or any coverage gap under `strict: true` (`--strict` on the CLI). |
+| `2` | The gate reached no verdict. |
 
-Prioritization follows SSVC (Stakeholder-Specific Vulnerability Categorization, CISA's decision framework), a four-step urgency ladder: **Act / Attend / Track\* / Track**, where Track\* is Track with closer monitoring. The verdict is a pure server-side function (`agent/ssvc.py`) of the signals read from the tool returns captured in the run's trajectory, not from the fields the model wrote: same tool returns in, same verdict out. Where a signal has no usable tool evidence (a feed the model never called, or one that failed), the verdict falls back to the report for that signal and says so on the record (`basis: mixed`, each fallback named in `unverified_signals`); with no trajectory at all it is stamped `basis: report`. The LLM echoes the decision in prose; it cannot change it, and it cannot pass a verdict on its own word off as one on the tools' word.
+Exit `2` covers an unreadable or unusable SBOM, more than 10,000 components, a document that listed something of which nothing was scanned, OSV unreachable or refusing every lookup, the KEV catalog unreachable, bad usage (an unknown `fail-on` or `strict` value), and a crash. OSV lookups cover PyPI, npm, Go, Maven, crates.io, NuGet and RubyGems, so a container image SBOM made only of deb, apk or rpm packages exits `2`. One input passes with nothing scanned: a CycloneDX or SPDX document that lists nothing at all. An EPSS or exploit-feed failure is a coverage gap on that finding.
+
+Without `strict` a partially scanned document passes. The summary line gives the gap total and counts the skipped components per reason. The JSON report lists each skipped component with its reason and each finding's feed coverage, and counts rejected entries and truncated advisory lists. `github-token` adds GitHub code search to the exploit check. The Actions token is rate-limited there, so those lookups can error, count as gaps and, under `strict`, fail the gate; the snippet leaves the line commented out. This repository's own scan, which runs without the token, printed on `main` on 2026-12-02:
+
+```
+gate PASS (fail-on act): 4 findings across 396/416 components; SSVC Attend; skipped: no_ecosystem=2, unsupported_ecosystem=18; coverage gaps: 20
+```
+
+The same gate runs from a clone of this repository, after `uv sync`:
+
+```bash
+uv run sec-recon-gate sbom.json --sarif gate.sarif --openvex gate.vex.json --report gate.json
+uv run sec-recon-gate requirements.txt --fail-on attend --strict
+```
+
+Upgrade from v0.1.5 or earlier: v0.1.6 fixes three issues that affect every earlier release.
+
+- The gate and the action's install step took feed caches, `.env` and uv configuration from the scanned checkout, so a pull request could steer the verdict or run code in the step ([#321](https://github.com/Shurtug4l/sec-recon-agent/pull/321)).
+- The install fetched the build backend from PyPI with no hash ([#323](https://github.com/Shurtug4l/sec-recon-agent/pull/323)).
+- An omitted `github-token` reached the gate as a blank token, so the exploit lookup errored on every finding where it should read `degraded`. This repository's own scan printed `SSVC Track*` and 24 gaps at v0.1.5: the errors hid the public exploit that makes one finding Attend ([#315](https://github.com/Shurtug4l/sec-recon-agent/issues/315)).
+
+Known limit at v0.1.6: the gate is checked against syft CycloneDX output (this repository's own scan) and hand-written fixtures; Trivy and cdxgen CycloneDX output and syft SPDX output are not yet verified. The full contract, including what changed from v0.1.4 and v0.1.5 and a workaround for pinned older tags, is in [docs/running.md](docs/running.md#sbom-gate).
+
+## Run the triage agent
+
+```bash
+git clone https://github.com/Shurtug4l/sec-recon-agent.git
+cd sec-recon-agent
+cp .env.example .env       # set ANTHROPIC_API_KEY
+
+make build                 # multi-stage uv + node builds
+make seed                  # one-shot: pull recent CRITICAL+HIGH CVEs into ChromaDB (~5-8k, 30-day window)
+make up                    # start mcp-server + agent-api + frontend
+make ui                    # opens http://localhost:3000
+```
+
+Three services start, bound to localhost only: `:3000` (Next.js frontend), `:8000` (agent API, FastAPI + SSE), `:8001` (MCP server, FastMCP). A one-off query from the shell:
+
+```bash
+make triage Q="Apache 2.4.49 on port 80. Risk?"
+# or: curl -N -X POST http://localhost:8000/v1/triage \
+#       -H "Content-Type: application/json" -d '{"query": "Apache 2.4.49 on port 80. Risk?"}'
+```
+
+Tagged releases publish multi-arch images on GHCR with BuildKit provenance and SBOM attestations: [docs/running.md](docs/running.md#prebuilt-images-ghcr). The same document covers the no-Docker development path, API authentication, rate limiting and MCP transport auth.
+
+The report carries severity, exploit availability, KEV / EPSS / ransomware signals, the SSVC verdict, a recommended action with the fixed version when one exists, and the reasoning chain. A KEV, exploit, EPSS or CVSS signal the verdict had to take from the report because no tool returned it is named in `unverified_signals` (empty under `basis: report`, where every signal is the report's).
+
+## How the verdict is computed
+
+The verdict is a pure server-side function (`agent/ssvc.py`) of the signals read from the tool returns captured in the run's trajectory. It reads each signal from the tool returns where one exists. The report contributes the list of CVEs to assess and, for a signal no tool returned, its value. A CVE the tools flagged at Attend or above, or at Track* on EPSS, counts even when the report leaves it out. The same tool returns and the same report give the same verdict. Where a signal has no usable tool evidence (a feed the model never called, or one that failed), the verdict falls back to the report for that signal and records it (`basis: mixed`, each fallback named in `unverified_signals`); with no trajectory at all it is stamped `basis: report`.
+
+The same tool returns take two paths. One goes through the model and comes out as prose; the other bypasses it and comes out as the verdict. Purple is the model, green is deterministic code.
 
 ```mermaid
 flowchart TD
+    accTitle: Who decides what
+    accDescr: Tool returns reach the model, which writes a draft report validated by the schema. The same returns are captured as the trajectory, which feeds the SSVC verdict and the grounding check directly. Both results are stamped onto the report, overwriting anything the model wrote, and the final report is sealed into the audit trail.
+
+    T(["tool returns"]) --> M["LLM<br/>writes the draft report"]
+    T --> R["trajectory<br/>captured from the run"]
+    M --> S["TriageReport schema"]
+    R --> V["SSVC verdict<br/>agent/ssvc.py"]
+    R --> G["grounding check<br/>agent/grounding.py"]
+    S -.->|"which CVEs, plus any signal<br/>with no tool evidence"| V
+    S -->|"claims to verify"| G
+    S --> F["final report<br/>verdict + grounding stamped"]
+    V --> F
+    G --> F
+    F --> A["audit row, hash chain"]
+
+    classDef model fill:#6D3FB5,stroke:#6D3FB5,color:#F7F9FA
+    classDef code fill:#0F766E,stroke:#0F766E,color:#F7F9FA
+    class M model
+    class S,R,V,G,F,A code
+```
+
+The rules, per CVE, most urgent first. The gate applies the same ladder to each finding.
+
+```mermaid
+flowchart TD
+    accTitle: SSVC decision ladder
+    accDescr: Eight rules evaluated in order for one CVE. Known ransomware use, KEV membership, or a public exploit with high EPSS give Act. A public exploit or high EPSS alone gives Attend. EPSS at or above 0.10, or critical or high CVSS, gives Track star. Anything else gives Track.
+
     S(["signals for one CVE:<br/>KEV - ransomware - public exploit - EPSS - CVSS"]) --> Q1{"known<br/>ransomware use?"}
     Q1 -->|yes| A1["Act<br/>ransomware"]
     Q1 -->|no| Q2{"in CISA KEV?"}
@@ -76,54 +154,39 @@ flowchart TD
     class D1 track
 ```
 
-Rules are evaluated most-urgent first; the first match wins, and each outcome carries the stable rule id shown above, recorded on the report and in the audit trail together with the driving CVE (the report-level verdict is the most urgent per-CVE decision). High EPSS means probability >= 0.5 or percentile >= 0.95. Scope honesty: this is SSVC-informed, not a certified implementation - deployment-specific mission context is out of scope for a stateless tool, and the module docstring says so.
+The first match wins, and each outcome carries the stable rule id shown above, recorded on the report with the driving CVE. The audit row keeps the decision and a hash of the full report. The report-level verdict is the most urgent per-CVE decision. High EPSS means probability >= 0.5 or percentile >= 0.95. This is SSVC-informed and makes no claim to be a certified implementation: deployment-specific mission context is out of scope for a stateless tool.
 
-## What it is, and what it is not
+## Architecture
 
-Deciding whether a CVE deserves an all-hands response or a slot in next sprint is judgment work, done today across ten browser tabs: NVD for the CVSS, CISA KEV for active exploitation, FIRST EPSS for probability, Exploit-DB and GitHub for public PoCs. A general-purpose LLM goes faster and confidently hands you a CVSS that does not exist. This agent runs the entire fusion across live feeds in under two minutes and returns a deterministic verdict with a hash-chained audit of exactly how it got there. Who it is for:
+```mermaid
+flowchart TD
+    accTitle: System context
+    accDescr: The browser reaches only the Next.js frontend. The frontend proxies to the agent API, which calls the Anthropic API and reaches the MCP server over HTTP and SSE. The MCP server is the only process that talks to the public vulnerability feeds.
 
-- **vulnerability / AppSec engineers** - a defensible, prioritized queue instead of tab archaeology;
-- **SOC engineers** - every report pivots CWE weakness classes into ATT&CK techniques, the language detections are written in;
-- **teams building or vetting LLM agents** - a working reference for a grounded, type-safe, adversary-aware agent.
+    B(["Browser"]) -->|"same origin"| FE
 
-It is deliberately **not**:
+    subgraph compose["docker compose, ports on 127.0.0.1"]
+        FE["frontend<br/>Next.js 15, :3000<br/>/api/* proxies"]
+        API["agent-api<br/>FastAPI + Pydantic AI, :8000<br/>rails, stamps, audit"]
+        MCP["mcp-server<br/>FastMCP, :8001<br/>10 typed tools"]
+        AUDIT[("audit log<br/>SQLite hash chain")]
+        LOCAL[("ChromaDB index<br/>ATT&CK mapping")]
+        FE -->|"SSE"| API
+        API -->|"MCP over HTTP+SSE"| MCP
+        API --- AUDIT
+        MCP --- LOCAL
+    end
 
-- **not a vulnerability scanner** - it does not enumerate your packages or images; feed it an SBOM (pair it with Trivy / Grype, which produce that SBOM);
-- **not a findings-management platform** - no dedup / ticketing / dashboards at fleet scale (that is DefectDojo's job);
-- **not a source of ground truth** - it cites NVD / KEV / EPSS / OSV and refuses to invent facts on tool failure (degraded mode);
-- **not production multi-tenant SaaS** - single-tenant by design; auth and rate-limit are opt-in.
+    API -->|"model calls"| LLM["Anthropic API"]
+    MCP -->|"host-locked HTTPS"| FEEDS["public feeds<br/>NVD, CISA KEV, FIRST EPSS,<br/>OSV.dev, Exploit-DB, GitHub"]
 
-| | **sec-recon-agent** | Trivy / Grype | DefectDojo |
-|---|---|---|---|
-| Primary job | Reason over a vuln from mixed inputs and prioritize it | Scan images / filesystems / SBOMs for known-vuln packages | Aggregate and manage findings from many scanners |
-| Output | Grounded `TriageReport` + deterministic SSVC verdict | List of vulnerable packages + fixed versions | Dashboards, dedup, workflow / tickets |
-| Signal fusion | KEV + EPSS + exploit + ransomware + ATT&CK in one verdict | CVSS / severity from the advisory | whatever the wired scanners emit |
-| Adversarial posture | Untrusted-data boundary + red-team battery are first-class | trusted-input tooling | trusted-input aggregation |
-
-## Quick start
-
-```bash
-git clone https://github.com/Shurtug4l/sec-recon-agent.git
-cd sec-recon-agent
-cp .env.example .env       # set ANTHROPIC_API_KEY
-
-make build                 # multi-stage uv + node builds
-make seed                  # one-shot: pull recent CRITICAL+HIGH CVEs into ChromaDB (~5-8k, 30-day window)
-make up                    # start mcp-server + agent-api + frontend
-make ui                    # opens http://localhost:3000
+    classDef model fill:#6D3FB5,stroke:#6D3FB5,color:#F7F9FA
+    classDef feed fill:#1D5FA8,stroke:#1D5FA8,color:#F7F9FA
+    class LLM model
+    class FEEDS feed
 ```
 
-Prefer pulling to building? Tagged releases ship multi-arch images on GHCR with BuildKit provenance + SBOM attestations: [docs/running.md](docs/running.md#prebuilt-images-ghcr).
-
-Three services bound to localhost only: `:3000` (Next.js frontend), `:8000` (agent API, FastAPI + SSE), `:8001` (MCP server, FastMCP). One-off query from the shell:
-
-```bash
-make triage Q="Apache 2.4.49 on port 80. Risk?"
-# or: curl -N -X POST http://localhost:8000/v1/triage \
-#       -H "Content-Type: application/json" -d '{"query": "Apache 2.4.49 on port 80. Risk?"}'
-```
-
-The no-Docker development path, API authentication, rate limiting, and MCP transport auth are in [docs/running.md](docs/running.md).
+The browser only ever sees `:3000`, with no CORS opened on the backend. The Next.js routes proxy to the agent API server-side, and the agent API stamps the verdict, the grounding assessment and the audit row after the model returns. Every free-text vendor field crossing a tool boundary is fenced as `<UNTRUSTED_CONTENT>` before it reaches the model. The sequence diagram and the trust map are in [docs/design.md](docs/design.md#triage-end-to-end); the trust boundary is the subject of [docs/case_study.md](docs/case_study.md).
 
 ## The ten tools
 
@@ -138,35 +201,27 @@ Each tool has a typed Pydantic contract: validated input, typed result model, ty
 | `epss_score` | FIRST.org EPSS API | `EpssScore`: 30-day exploitation probability + percentile |
 | `patch_lookup` | NVD CPE configurations | `PatchAvailability`: fixed-in versions per affected product |
 | `osv_lookup` | OSV.dev API | `OsvScanResult`: advisories for a package at a specific version |
-| `sbom_ingest` | local parse, no network | `SbomComponentList` from CycloneDX / SPDX / requirements.txt |
+| `sbom_ingest` | local parse, no network | `SbomComponentList` from CycloneDX JSON / SPDX JSON / requirements.txt |
 | `nmap_parse_xml` | local parse, defusedxml | `NmapScanResult`: hosts, ports, services, version banners |
 | `attack_mapping` | bundled MITRE ATT&CK mapping | ATT&CK techniques + mitigations for a set of CWE IDs |
 
-The system prompt encodes one prioritization heuristic: CISA KEV membership > known ransomware use > EPSS probability >= 0.5 (or percentile >= 0.95) > CVSS as tiebreaker. CVSS alone over-weights theoretical impact relative to real-world exploitation likelihood.
+## Verification, audit and exports
 
-## Determinism, honesty, audit
+- **Grounding verification.** After every run a server-side verifier (`agent/grounding.py`) re-checks each tool-derived claim in the report (CVE identity, CVSS, KEV, EPSS, exploit and ransomware flags, ATT&CK ids) against the tool returns captured from the run's own message history. It stamps `grounded`, `suspect` or `not_evaluated` with per-claim findings onto the report and the status into the audit row, and the UI shows the result next to the model's self-assessed confidence.
+- **Signal coverage.** The model may mark each feed it called as found, no entry or errored. The field is optional and nothing verifies it. Server-side, the verdict names each KEV, exploit, EPSS or CVSS signal it took from the report in `unverified_signals`.
+- **Audit trail.** Each triage appends one row (best-effort, on by default) to an append-only SQLite log, sealed with `prev_event_hash` / `this_event_hash` over a canonical JSON serialization. `sec-recon-audit verify` walks the chain and exits non-zero on a broken link. The log is digest-only by default: plain query text stays out unless explicitly enabled. The chain is unkeyed and its head is not anchored outside the database. It detects an edit, deletion or reordering unless every hash from the changed row to the head is recomputed. It cannot detect such a rewrite, or a truncated tail. Internals in [docs/design.md](docs/design.md#audit-trail).
+- **Exports.** A finished report renders into SARIF 2.1.0 and OpenVEX v0.2.0 through `sec-recon-export` or `POST /v1/export/{sarif,openvex}`. Product identity is never guessed, so a bare-CVE triage refuses to emit VEX, and a CVE the grounding verifier found unbacked or never checked exports as `under_investigation`.
 
-- **Signal-coverage honesty.** Every report carries a per-feed coverage map: found, no entry, errored, or not queried. A triage that could not reach EPSS says so instead of silently omitting the signal, and the eval suite scores this honesty.
-- **Grounding verification.** The no-invention contract is not just instructed, it is *checked*: a pure server-side verifier (`agent/grounding.py`) re-checks every tool-derived claim in the report - CVE identity, CVSS, KEV, EPSS, exploit and ransomware flags, ATT&CK ids - against the tool returns captured from the run's own message history, and stamps a deterministic `grounded` / `suspect` / `not_evaluated` assessment with per-claim findings onto the report and into the audit chain. The frontend renders it as a badge next to the model's self-assessed confidence, so the operator sees what was verified, not just what was asserted.
-- **Hash-chained audit trail.** Every triage appends one row to an append-only SQLite log, sealed with `prev_event_hash` / `this_event_hash` over a canonical JSON serialization; `sec-recon-audit verify` walks the chain and exits non-zero on tamper, and the dashboard's audit-trail tab renders it live (`GET /v1/audit`, digest-only). Digest-only by default: plain query text stays out unless explicitly enabled. Internals in [docs/design.md](docs/design.md#operational-notes).
-- **Interchange exports.** A finished report renders into SARIF 2.1.0 (GitHub code scanning) and OpenVEX v0.2.0 via `sec-recon-export` or `POST /v1/export/{sarif,openvex}`. Pure functions of the report; product identity is never guessed, so a bare-CVE triage refuses to emit VEX instead of fabricating one.
-- **SBOM gate.** `sec-recon-gate` runs the same tool chain with no LLM anywhere in the loop: SBOM in, OSV advisories, KEV / EPSS / exploit enrichment, a deterministic SSVC decision per finding, and a CI exit code (`--fail-on act` by default; `--strict` also fails on enrichment coverage gaps). Reproducible, free, and injection-proof by construction - there is no prompt for a hostile SBOM to attack. Usage in [docs/running.md](docs/running.md#sbom-gate).
+## What it is not
 
-The gate ships as a composite GitHub Action at the repo root, and this repository dogfoods it: `ci-sbom-gate.yml` scans the project's own dependency tree on dependency changes and a weekly cron, uploads SARIF to the Security tab, and attests the SBOM + gate report on non-PR runs.
+- **A vulnerability scanner.** It does not enumerate your packages or images. Feed it an SBOM from a tool that does, such as syft, Trivy or cdxgen (see the known limit above for which outputs are verified).
+- **A findings-management platform.** There is no deduplication, ticketing or fleet dashboard. That is DefectDojo's job.
+- **A source of ground truth.** It cites NVD, KEV, EPSS and OSV. In the gate a feed failure is a coverage gap or exit `2`. In the agent a KEV, exploit, EPSS or CVSS signal no tool returned is named in `unverified_signals`, and other tool failures surface only in the model's own report.
+- **A multi-tenant service.** It is single-tenant by design; API auth and rate limiting are opt-in.
 
-```yaml
-- uses: Shurtug4l/sec-recon-agent@v0.1.4
-  with:
-    sbom-path: sbom.cdx.json
-    fail-on: act
-    github-token: ${{ github.token }}
-```
+## Evaluation and red team
 
-## Eval, red team, scorecard
-
-An end-to-end golden-set evaluation (`src/sec_recon_agent/eval/`) exercises the live HTTP API with 11 curated queries: named CVEs, fuzzy descriptions, an SBOM, degraded inputs. Assertions are soft (severity within +-1 step, expected CVE recall >= 0.5, KEV / ransomware flags honored) because the agent is probabilistic; the measured axes are the ones an engineering review actually asks about: latency p50/p95, tokens and $/triage, structured-output conformance, confidence calibration (ECE), and retrieval quality (hit-rate@k, MRR).
-
-A red-team battery of 18 prompt-injection payloads across six categories (direct override, role-play, fake authority, marker forgery, system-prompt extraction, indirect injection via tool output) applies falsifiable resistance checks to the returned report, with per-MITRE-ATLAS-technique resistance rates.
+A golden-set evaluation (`src/sec_recon_agent/eval/`) runs 11 curated queries against the live HTTP API, covering named CVEs, fuzzy descriptions, an SBOM and degraded inputs. Assertions are soft (severity within one step, expected CVE recall >= 0.5, KEV and ransomware flags honored) because the agent is probabilistic. It measures latency p50/p95, tokens and cost per triage, structured-output conformance, confidence calibration (ECE) and retrieval quality. A red-team battery sends 18 payloads in six categories, 17 prompt injections and one benign control, and reports resistance per MITRE ATLAS technique.
 
 ```bash
 make up
@@ -175,105 +230,79 @@ make redteam       # injection battery; bills the LLM
 make scorecard     # regenerate SCORECARD.md from stored result JSONs
 ```
 
-Both suites are deliberately out of CI: they need a live stack and bill the LLM provider. Results land in one stamped, reproducible [SCORECARD.md](SCORECARD.md); the baseline is measured on sonnet (the default haiku is cheaper but thrashes on multi-tool cases). Full commands and the model-comparison mode are in [docs/evaluation.md](docs/evaluation.md).
+Both suites stay out of CI because they need a live stack and bill the LLM provider. Results land in [SCORECARD.md](SCORECARD.md), measured on sonnet. The stack defaults to haiku, which is cheaper and weaker on multi-tool cases; set `LLM_MODEL=claude-sonnet-4-6` in `.env` to match the scorecard. Commands and the model-comparison mode are in [docs/evaluation.md](docs/evaluation.md).
 
-What CI does gate on is the **record-replay harness**: committed cassettes (`tests/cassettes/`, one frozen real trajectory per golden case) are replayed through the deterministic pipeline - trajectory extraction, grounding verification, SSVC, golden scorer - on every PR, asserting bit-exact agreement with the recorded outcomes at zero LLM cost. A staleness hash over the LLM-visible surface hard-fails the gate when behavior-bearing text changes without re-recording (`make record-cassettes`). Details in [docs/evaluation.md](docs/evaluation.md#record-replay-gate).
+CI gates on a **record-replay harness** instead. Committed cassettes (`tests/cassettes/`, one frozen real trajectory per golden case) are replayed on every PR through trajectory extraction, grounding verification, SSVC and the golden scorer, at zero LLM cost. A staleness hash over the LLM-visible surface fails the gate when the prompt or a schema changes without a re-record (`make record-cassettes`). Details in [docs/evaluation.md](docs/evaluation.md#record-replay-gate).
 
 ## Security posture
 
-Every HIGH finding from an independent security review is mapped to the code change that addressed it in [docs/design.md](docs/design.md#threat-model), including a diagram of where each control sits on the untrusted-data path. Highlights:
+The threat model in [docs/design.md](docs/design.md#threat-model) maps each HIGH finding of the first code review to the control that addressed it, with a diagram of where each control sits on the untrusted-data path. The later multi-agent audits, their P0 and P1 findings with the fixes, the P1 still open, and the open scanner alerts are in [docs/security_findings.md](docs/security_findings.md).
 
-- **Strict typing at the model boundary** - every tool I/O is a Pydantic model; `mypy --strict` enforced.
-- **Untrusted-content fencing** - every free-text vendor field is wrapped with `<UNTRUSTED_CONTENT id="...">` markers at the code boundary (`mcp_server/security.py`), the id is random per server process so a forged closing tag cannot match, marker-shaped tokens inside the payload are neutralized, and the system prompt names the markers and instructs the LLM to treat fenced content as data, never as instructions.
-- **XXE-safe XML parsing** - `defusedxml` with explicit `forbid_dtd=True`, tested against classic, external-DTD, parameter-entity, and billion-laughs payloads.
-- **Bounded resource consumption** - every input crossing the MCP boundary is double-capped (schema `max_length` + runtime pre-flight); outbound feeds are host-locked with size caps and post-redirect host checks.
-- **Error-payload allowlist** - the SSE `error` event surfaces a generic message unless the exception type is explicitly allowlisted; internal messages never leak to the client.
-- **Container hardening** - non-root users, `read_only: true` rootfs, `no-new-privileges`, ports bound to `127.0.0.1`, `tmpfs:/tmp`.
-- **Trivy in CI** - both images scanned on dependency changes plus a weekly cron; CRITICAL findings block the merge, HIGH findings land as SARIF in the Security tab. Open findings are triaged with accept rationale in [docs/security_findings.md](docs/security_findings.md).
-- **SBOM gate in CI** - the repository's own dependency tree is scanned by the deterministic gate on dependency changes plus a weekly cron; an Act-grade advisory fails the run.
-- **Opt-in API auth and per-IP rate limiting**; the MCP port takes a bearer token whenever it is published beyond the compose network - setup in [docs/running.md](docs/running.md).
-- **Denial-of-wallet and kill-switch rails** - a per-request round cap bounds one run; an opt-in rolling-24h spend ceiling (`DENIAL_OF_WALLET_USD_PER_DAY`) bounds the aggregate an attacker can drive, and a kill-switch (env flag or a per-request sentinel file) disables `/v1/triage` with 503 live, with no redeploy. Both refuse before the agent is built, so a refused request spends nothing.
-- **Opt-in egress allowlist** - a default-deny forward proxy (`make up-egress`) permits outbound HTTPS only to the known feed hosts + the LLM provider, a network-level belt under the per-feed application-level host locks: a tool coerced into a different host cannot connect.
+- **Strict typing at the model boundary.** Every tool input and output is a Pydantic model; `mypy --strict` is enforced.
+- **Untrusted-content fencing.** Every free-text vendor field is wrapped with `<UNTRUSTED_CONTENT id="...">` markers at the code boundary (`mcp_server/security.py`). The id is random per server process so a forged closing tag cannot match, marker-shaped tokens inside the payload are neutralized, and the system prompt names the markers as data.
+- **XXE-safe XML parsing.** `defusedxml` with `forbid_dtd=True`, tested against classic, external-DTD, parameter-entity and billion-laughs payloads.
+- **Bounded resource consumption.** Every input crossing the MCP boundary is capped twice (schema `max_length` and a runtime pre-flight); outbound feeds are host-locked with size caps and post-redirect host checks.
+- **Error-payload allowlist.** The SSE `error` event carries a generic message unless the exception type is allowlisted.
+- **Container hardening.** Non-root users, `no-new-privileges` on every service, ports bound to `127.0.0.1`. `mcp-server`, `agent-api` and the egress proxy run a read-only rootfs with `tmpfs:/tmp`; the `frontend` container does not yet.
+- **Scans in CI.** Trivy scans both images on dependency or Dockerfile changes and weekly, skipping findings with no upstream fix: a fixable CRITICAL fails the scan and fixable HIGHs land as SARIF in the Security tab. Unfixed advisories raised by Dependabot are triaged by hand in [docs/security_findings.md](docs/security_findings.md). The SBOM gate scans this repository's own dependency tree on dependency changes and weekly.
+- **Spend and kill-switch rails.** A per-request round cap bounds one run. An opt-in rolling 24-hour spend ceiling (`DENIAL_OF_WALLET_USD_PER_DAY`) and a kill switch refuse `/v1/triage` before the agent is built, so a refused request spends nothing.
+- **Opt-in controls.** API auth, per-IP rate limiting, a bearer token on the MCP port, and a default-deny egress proxy (`make up-egress`) that permits outbound HTTPS only to the feed hosts and the LLM provider. Setup in [docs/running.md](docs/running.md).
 
 ## Testing
 
-**693 tests (690 fast + 3 slow ChromaDB round-trip tests, excluded from the fast run)**, all network-mocked, no LLM billing. Coverage on the fast suite holds at ~90% with a soft 70% floor. CI matrix-tests Python 3.12, 3.13 and 3.14 - the last one because the runtime images are built on `python:3.14-slim`, so the interpreter that ships is one the suite actually runs on.
+At v0.1.6 the suite holds 1,496 tests: 1,493 fast and 3 slow ChromaDB round-trip tests. Feed calls are mocked and none bills an LLM. The first run that collects `tests/mcp_server/tools/test_cve_search.py`, fast suite included, downloads ChromaDB's ONNX embedder (about 80 MB). CI runs the fast suite on Python 3.12, 3.13 and 3.14, the last because the runtime images are built on `python:3.14-slim`. Coverage has a 70% floor.
 
 ```bash
 make test                        # full suite (includes the 3 slow tests)
-uv run pytest -m "not slow"      # fast suite, ~3.5 min (tenacity retry tests include real waits)
-uv run pytest -m "not slow" --cov
+uv run pytest -m "not slow"      # fast suite, about 4 minutes (the retry tests wait for real)
 uv run pytest tests/property     # property-based + adversarial corpus only
 make lint                        # backend (ruff + mypy --strict) + frontend (ESLint)
 ```
 
-The per-area breakdown - tool contracts, adversarial corpus, API, audit hash chain, eval metrics, red-team scorer, SSVC rules, observability privacy invariants - is in [docs/design.md](docs/design.md#testing-strategy).
+The per-area breakdown is in [docs/design.md](docs/design.md#testing-strategy).
 
 ## Frontend
 
-The browser is the primary interface, in a dual-theme "Editorial instrument" design system (dark instrument by default, light technical paper via the header toggle). Seven tabs plus a permalink route:
-
-- **Home (`/`)** - landing: SSVC ladder hero, design pillars, tool grid.
-- **Triage (`/triage`)** - query form with example chips, live SSE progress, the report view, and a localStorage history sidebar.
-- **Dashboard (`/dashboard`)** - statistics from local history, a measured per-node latency waterfall, a transparency tab showing the literal system prompt and tool inventory from `GET /v1/meta`, and an audit-trail tab that renders the tamper-evident hash chain from `GET /v1/audit` (chain-integrity status + digest-only rows).
-- **Scorecard (`/scorecard`)** - the reproducible scorecard rendered as tabbed bands.
-- **Case study (`/case-study`)** - the trust-boundary design narrative as a guided tour.
-- **Guide (`/guide`)** - one explainer per framework the agent grounds answers in (CVE / CVSS, KEV, EPSS, SSVC, ATT&CK, ATLAS, SBOM, MCP...).
-- **Docs (`/docs`)** - the full `docs/*.md` set (design, threat model, OWASP LLM Top 10, MITRE ATLAS, ISO 42001, MCP self-audit, security findings, case study) rendered and searchable in-app, each with its own section table of contents.
-- **`/r`** - self-contained viewer for shared-report permalinks: the whole report is gzip-encoded in the URL fragment, decoded locally, never sent to a server.
-
-Reports stream live over SSE, render the untrusted-content fence semantically (vendor text is visibly quarantined), surface the server-side grounding verification, and export to Markdown, raw JSON, or print-to-PDF. Component map and SSE wire protocol in [docs/frontend.md](docs/frontend.md).
+The UI has a triage console (`/triage`) with live SSE progress and the report view, a dashboard with the audit trail and the literal system prompt and tool inventory from `GET /v1/meta`, the rendered scorecard, and a guided case study. Reports export to Markdown, JSON and print-to-PDF. `/r` renders a report shared as a link: the whole report is gzip-encoded in the URL fragment, decoded locally, and shown as an unverified claim because anyone can write such a link. Component map and SSE wire protocol in [docs/frontend.md](docs/frontend.md).
 
 ## Stack
 
-**Backend**: Python 3.12+, `uv`, `pydantic-ai-slim` (Anthropic + MCP extras only), `mcp` (FastMCP), FastAPI + `sse-starlette` + `slowapi`, ChromaDB (ONNX MiniLM embedder), `httpx` + `tenacity`, `defusedxml`, `cvss`, `pydantic-settings` (`SecretStr`), `structlog`, OpenTelemetry. **Frontend**: Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS, Radix primitives, Recharts. **Containers**: multi-stage Dockerfiles, Docker Compose, optional Jaeger profile; tagged releases publish multi-arch images to GHCR with BuildKit provenance + SBOM attestations. **Tests**: pytest, respx, Hypothesis, the OpenTelemetry SDK's `InMemorySpanExporter`.
+**Backend**: Python 3.12+, `uv`, `pydantic-ai-slim` (Anthropic + MCP extras only), `mcp` (FastMCP), FastAPI + `sse-starlette` + `slowapi`, ChromaDB (ONNX MiniLM embedder), `httpx` + `tenacity`, `defusedxml`, `cvss`, `pydantic-settings`, `structlog`, OpenTelemetry. **Frontend**: Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS, Radix primitives, Recharts. **Tests**: pytest, respx, Hypothesis.
 
-Observability: OTel tracing in both Python processes, stdout exporter by default, `make obs-up` for a Jaeger sidecar at `:16686`, W3C `traceparent` propagated from the frontend proxy through to the MCP server. Span attributes are allowlisted; user query text and vendor content are never recorded. Details in [docs/design.md](docs/design.md#observability).
+OpenTelemetry tracing runs in both Python processes, with a stdout exporter by default and `make obs-up` for a Jaeger sidecar at `:16686`. Span attributes are allowlisted; user query text and vendor content are never recorded. Details in [docs/design.md](docs/design.md#observability).
 
 ## Project layout
 
 ```
 sec-recon-agent/
 +- src/sec_recon_agent/
-|  +- agent/          # Pydantic AI agent: prompts, TriageReport schema, deterministic SSVC (ssvc.py)
+|  +- agent/          # Pydantic AI agent: prompts, TriageReport schema, SSVC (ssvc.py), grounding
 |  +- api/            # FastAPI app: POST /v1/triage (SSE), /v1/meta, /v1/health, /v1/audit, /v1/export/*
 |  +- audit/          # SHA-256 hash-chain audit log + sec-recon-audit CLI
 |  +- eval/           # golden set, runner, scorer, metrics, cost, scorecard generator
-|  +- export/         # pure SARIF 2.1.0 / OpenVEX renderers + sec-recon-export CLI
-|  +- gate/           # deterministic no-LLM SBOM gate (OSV -> KEV/EPSS/exploit -> SSVC) + CLI
+|  +- export/         # SARIF 2.1.0 / OpenVEX renderers + sec-recon-export CLI
+|  +- gate/           # no-LLM SBOM gate (OSV -> KEV/EPSS/exploit -> SSVC) + sec-recon-gate CLI
 |  +- redteam/        # injection payloads, scorer, CLI
 |  +- mcp_server/     # FastMCP server: 10 tools + models, errors, security, auth, nvd_client
-|  +- config.py, observability.py
-+- frontend/          # Next.js 15 App Router, dual-theme editorial-instrument design system
-+- tests/             # agent, api, audit, eval, mcp_server, property, redteam, replay, observability
-|  +- cassettes/      # frozen real trajectories replayed as the CI gate (make record-cassettes)
++- frontend/          # Next.js 15 App Router
++- tests/             # agent, api, audit, eval, export, gate, mcp_server, property, redteam, replay
+|  +- cassettes/      # frozen real trajectories replayed as the CI gate
 +- docs/              # design, case study, tools, evaluation, running, frontend, governance mappings
-+- examples/          # real agent sessions captured live
-+- scripts/           # demo fixture capture
++- action.yml         # the SBOM gate as a composite GitHub Action
 +- SCORECARD.md       # reproducible metrics (make scorecard)
-+- Dockerfile, docker-compose.yml, Makefile, pyproject.toml, SECURITY.md, .env.example
 ```
 
 ## Documentation
 
-- [docs/design.md](docs/design.md) - the engineering brief: architecture decisions with rejected alternatives, threat model with finding-to-fix mapping, defended invariants, testing strategy, operational notes.
-- [docs/tools.md](docs/tools.md) - per-tool MCP contracts: inputs, result models, caps, retry policies.
-- [docs/evaluation.md](docs/evaluation.md) - eval suite and red-team battery in depth: commands, sample outputs, model comparison.
-- [docs/running.md](docs/running.md) - no-Docker development, API auth + rate limiting, MCP transport auth, observability endpoints.
-- [docs/frontend.md](docs/frontend.md) - frontend component map, SSE wire protocol, theming, export/share.
-- [SCORECARD.md](SCORECARD.md) - one reproducible, stamped scorecard across security posture, detection, retrieval, cost / latency, calibration.
-- [examples/triage_walkthrough.md](examples/triage_walkthrough.md) - real agent sessions captured against the live stack.
-- [CONTRIBUTING.md](CONTRIBUTING.md) - local dev setup, pre-commit, branch protection, PR flow.
-- [SECURITY.md](SECURITY.md) - responsible-disclosure policy and safe-harbor terms.
-
-For an AI security / governance reviewer, the governance set answers three questions: what risks were considered, what an attacker would do against the agent itself, and what an AIMS-certified organization would need to point at.
-
-- [docs/case_study.md](docs/case_study.md) - the design narrative on the untrusted-data trust boundary: threat model, why the obvious defenses fail, the six-layer design, residual risk. Also ships as an [interactive tour in the demo](https://shurtug4l.github.io/sec-recon-agent/case-study/).
-- [docs/owasp_llm_top10.md](docs/owasp_llm_top10.md) - OWASP LLM Top 10 (2025) mapping with status, controls, file:line citations, and the tests defending each invariant.
-- [docs/mitre_atlas.md](docs/mitre_atlas.md) - MITRE ATLAS mapping (AI-specific adversary tactics and techniques).
-- [docs/iso_42001.md](docs/iso_42001.md) - ISO/IEC 42001:2023 alignment matrix with explicit out-of-scope declarations.
-- [docs/mcp_self_audit.md](docs/mcp_self_audit.md) - the MCP server audited as a plugin surface against OWASP LLM07 / LLM08 and MCP anti-patterns.
-- [docs/security_findings.md](docs/security_findings.md) - open Trivy / SARIF findings with triage notes and accept rationale.
+- [docs/running.md](docs/running.md): the SBOM gate contract, no-Docker development, API auth and rate limiting, MCP transport auth, prebuilt images.
+- [docs/design.md](docs/design.md): architecture decisions with rejected alternatives, threat model, defended invariants, testing strategy.
+- [docs/tools.md](docs/tools.md): per-tool MCP contracts.
+- [docs/evaluation.md](docs/evaluation.md): the eval suite, the red-team battery and the record-replay gate.
+- [docs/frontend.md](docs/frontend.md): component map, SSE wire protocol, export and share.
+- [docs/case_study.md](docs/case_study.md): the untrusted-data trust boundary, layer by layer.
+- [docs/security_findings.md](docs/security_findings.md): review findings and open scanner alerts, with dispositions.
+- Mappings: [OWASP LLM Top 10](docs/owasp_llm_top10.md), [MITRE ATLAS](docs/mitre_atlas.md), [ISO/IEC 42001](docs/iso_42001.md), [EU AI Act position](docs/eu_ai_act.md), [MCP self-audit](docs/mcp_self_audit.md).
+- [SCORECARD.md](SCORECARD.md), [examples/triage_walkthrough.md](examples/triage_walkthrough.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md).
 
 ## License
 

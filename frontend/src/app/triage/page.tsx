@@ -81,7 +81,8 @@ export default function TriagePage() {
                 (fixed versions and open source advisories), plus SBOM and Nmap
                 parsers. The answer comes back as a typed{" "}
                 <code className="font-mono">TriageReport</code>; the reasoning
-                chain at the bottom of each report logs every tool call behind it.
+                chain at the bottom of each report is the model&apos;s own account
+                of the tool calls behind it.
               </p>
               <TriageForm
                 isRunning={state.isRunning}

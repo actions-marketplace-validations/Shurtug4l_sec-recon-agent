@@ -11,6 +11,12 @@ on `tool_call_id`. A call whose arguments failed output validation gets a
 RetryPromptPart instead of a return; a call with neither is left dangling
 (e.g. the run errored mid-round). Both are kept, marked by `outcome`, so the
 verifier can tell "tool answered" from "tool never answered".
+
+One return is not an answer: a function tool called in the same response as
+the accepted output is never executed (pydantic-ai's default
+`end_strategy="early"`), and the framework writes a successful ToolReturnPart
+for it anyway, over arguments it never validated. That call is recorded as
+`no_return`, or a model could manufacture "the tool was asked" at will.
 """
 
 from collections.abc import Sequence
@@ -20,6 +26,11 @@ from typing import Any, Literal
 from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 
 ToolOutcome = Literal["success", "failed", "denied", "no_return"]
+
+# The content pydantic-ai gives the return of a tool it did not execute. It is
+# an inline literal there, not an export: tests/agent/test_trajectory.py runs
+# a real agent and fails if the wording moves.
+_NOT_EXECUTED = "Tool not executed - a final result was already processed."
 
 
 @dataclass(frozen=True)
@@ -60,6 +71,9 @@ def extract_tool_invocations(messages: Sequence[object]) -> list[ToolInvocation]
                     args = {}
                 calls[part.tool_call_id] = (part.tool_name, dict(args))
             elif isinstance(part, ToolReturnPart):
+                if part.content == _NOT_EXECUTED:
+                    returns[part.tool_call_id] = (None, "no_return")
+                    continue
                 outcome: ToolOutcome = (
                     part.outcome if part.outcome in ("success", "failed", "denied") else "failed"
                 )

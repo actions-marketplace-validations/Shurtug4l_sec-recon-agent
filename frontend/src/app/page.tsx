@@ -58,7 +58,7 @@ const PILLARS = [
   },
   {
     title: "Grounded, and verified grounded",
-    body: "Every severity, CVSS score, exploit claim, and patch version is sourced from a typed tool call. After the run, a server-side verifier re-checks each claim against the actual tool output and stamps the report grounded or suspect. The reasoning chain is the audit log.",
+    body: "The model fills the report from typed tool returns. After the run, a server-side verifier re-checks the CVE ids, signal fields (CVSS, KEV, EPSS, exploit and ransomware flags) and ATT&CK ids against the actual tool output and stamps the report grounded or suspect. Summaries, severity labels and patch versions are not re-checked.",
   },
   {
     title: "Adversary-aware",
@@ -80,8 +80,8 @@ const MANUAL_WAY = [
 const AGENT_WAY = [
   "One query returns one grounded, schema-bound TriageReport",
   "Deterministic SSVC verdict: Act / Attend / Track* / Track",
-  "Every number sourced from a typed tool call, or flagged as missing",
-  "Hash-chained, tamper-evident audit of the whole reasoning chain",
+  "CVSS, KEV, EPSS and exploit claims re-checked against the tool returns",
+  "Hash-chained, tamper-evident audit row sealed for every triage",
 ];
 
 const AUDIENCES = [
@@ -119,6 +119,7 @@ const GOVERNANCE_DOCS = [
   { slug: "owasp_llm_top10", label: "OWASP LLM Top 10" },
   { slug: "mitre_atlas", label: "MITRE ATLAS" },
   { slug: "iso_42001", label: "ISO/IEC 42001" },
+  { slug: "eu_ai_act", label: "EU AI Act" },
   { slug: "mcp_self_audit", label: "MCP self-audit" },
   { slug: "security_findings", label: "Security findings" },
 ];
@@ -163,9 +164,9 @@ export default function Landing() {
                   a custom MCP server (Model Context Protocol: the open standard
                   that gives LLM tools a typed, auditable contract), and returns a
                   strictly-typed{" "}
-                  <code className="font-mono text-foreground">TriageReport</code>.
-                  No hallucinated CVSS scores, no invented patches, no free-text
-                  bypass.
+                  <code className="font-mono text-foreground">TriageReport</code>,
+                  never free text. An invented CVSS score, KEV flag or EPSS value
+                  is flagged by a server-side check after the run.
                 </p>
                 <div className="reveal mt-8 flex flex-wrap items-center gap-3" style={reveal(3)}>
                   <Button asChild size="lg">

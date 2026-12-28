@@ -53,14 +53,24 @@ export const GROUP_ORDER: CommandGroupName[] = [
   "Project",
 ];
 
+// Demo exports build with trailingSlash, so usePathname reports "/triage/".
+// The exact-path checks below need one form in both build modes.
+export function routeOf(rawPathname: string): string {
+  return rawPathname !== "/" ? rawPathname.replace(/\/$/, "") : "/";
+}
+
 export interface CommandCtx {
   router: ReturnType<typeof useRouter>;
-  // usePathname() value; basePath-stripped, so comparisons are host-agnostic.
+  // routeOf(usePathname()); basePath-stripped, so comparisons are host-agnostic.
   pathname: string;
-  // The report currently displayed (live run or selected history entry).
+  // The visitor's own report (live run or selected history entry); null on
+  // /r, where the report on screen came from the link.
   report: TriageReport | null;
-  // The query that produced it; feeds the markdown export header.
+  // The query behind ctx.report; feeds the markdown export header. Undefined
+  // on /r.
   query: string | undefined;
+  // Whether the page on screen renders an element with this id.
+  pageHas: (elementId: string) => boolean;
   runTriage: (query: string) => void;
 }
 
@@ -96,6 +106,15 @@ function exportStamp(): string {
 
 const hasReport = (ctx: CommandCtx): boolean => ctx.report !== null;
 
+// On /r the report on screen came from the link. The provider drops the
+// visitor's history selection there (it survives in-app navigation); this
+// guard holds even for a ctx that carries it, and for a pathname nobody
+// normalized. The exports and the share link are hidden, and the actions
+// that only drive the page key off what it renders.
+export const isSharedRoute = (pathname: string): boolean => routeOf(pathname) === "/r";
+const onSharedRoute = (ctx: CommandCtx): boolean => isSharedRoute(ctx.pathname);
+const hasOwnReport = (ctx: CommandCtx): boolean => !onSharedRoute(ctx) && hasReport(ctx);
+
 const REPORT_ACTIONS: PaletteCommand[] = [
   {
     id: "report:copy-link",
@@ -103,10 +122,10 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     group: "Report actions",
     keywords: ["share", "permalink", "url"],
     icon: Share2,
-    visible: hasReport,
+    visible: hasOwnReport,
     run: async ({ report, query }) => {
       if (!report) return;
-      // buildPermalink returns null for oversized reports; without a toast
+      // buildPermalink returns null for reports it cannot share; without a toast
       // surface the palette stays silent, same accepted tradeoff as closing
       // before the clipboard write resolves.
       const url = await buildPermalink(report, window.location.origin, query);
@@ -120,7 +139,7 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     keywords: ["download", "markdown"],
     icon: Download,
     hint: ".md",
-    visible: hasReport,
+    visible: hasOwnReport,
     run: ({ report, query }) => {
       if (!report) return;
       downloadMarkdown(`triage-${exportStamp()}.md`, reportToMarkdown(report, query));
@@ -133,7 +152,7 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     keywords: ["download", "raw", "machine-readable"],
     icon: Braces,
     hint: ".json",
-    visible: hasReport,
+    visible: hasOwnReport,
     run: ({ report }) => {
       if (!report) return;
       downloadJson(`triage-${exportStamp()}.json`, JSON.stringify(report, null, 2));
@@ -148,7 +167,10 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     hint: "print",
     // The @media print stylesheet targets #printable-report, which is in the
     // DOM only where TriageReportView is mounted.
-    visible: (ctx) => hasReport(ctx) && (ctx.pathname === "/triage" || ctx.pathname === "/r"),
+    visible: (ctx) =>
+      onSharedRoute(ctx)
+        ? ctx.pageHas("printable-report")
+        : hasReport(ctx) && ctx.pathname === "/triage",
     run: () => window.print(),
   },
   {
@@ -160,7 +182,9 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     // #grounding-section exists only where TriageReportView is mounted and the
     // report carries a grounding assessment (absent on pre-grounding history).
     visible: (ctx) =>
-      !!ctx.report?.grounding && (ctx.pathname === "/triage" || ctx.pathname === "/r"),
+      onSharedRoute(ctx)
+        ? ctx.pageHas("grounding-section")
+        : !!ctx.report?.grounding && ctx.pathname === "/triage",
     run: () => {
       document.getElementById("grounding-section")?.scrollIntoView({
         behavior: prefersReducedMotion() ? "auto" : "smooth",
@@ -178,7 +202,9 @@ const REPORT_ACTIONS: PaletteCommand[] = [
     // report carries an ssvc assessment (absent on pre-ssvc history). It is
     // closed by default, so the trace listens for this event to open + scroll.
     visible: (ctx) =>
-      !!ctx.report?.ssvc && (ctx.pathname === "/triage" || ctx.pathname === "/r"),
+      onSharedRoute(ctx)
+        ? ctx.pageHas("ssvc-decision-trace")
+        : !!ctx.report?.ssvc && ctx.pathname === "/triage",
     run: () => window.dispatchEvent(new Event(SSVC_TRACE_EVENT)),
   },
 ];

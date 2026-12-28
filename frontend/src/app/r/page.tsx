@@ -8,6 +8,7 @@ import { Header } from "@/components/header";
 import { TriageReportView } from "@/components/triage-report-view";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { DEMO_MODE } from "@/demo/config";
 import { decodeReport } from "@/lib/permalink";
 import type { SharedReport } from "@/lib/permalink";
 
@@ -26,7 +27,7 @@ export default function SharedReportPage() {
       return;
     }
     let cancelled = false;
-    decodeReport(decodeURIComponent(match[1])).then((decoded) => {
+    decodeReport(match[1]).then((decoded) => {
       if (cancelled) return;
       if (decoded) {
         setShared(decoded);
@@ -82,7 +83,7 @@ export default function SharedReportPage() {
               </div>
               <Button asChild size="sm" variant="outline">
                 <Link href="/triage">
-                  Run your own <ArrowRight className="h-4 w-4" />
+                  {DEMO_MODE ? "Replay an example" : "Run your own"} <ArrowRight className="h-4 w-4" />
                 </Link>
               </Button>
             </div>

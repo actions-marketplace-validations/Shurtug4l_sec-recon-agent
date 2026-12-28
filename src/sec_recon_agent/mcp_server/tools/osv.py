@@ -21,6 +21,7 @@ Hardening mirrors the other external-HTTP tools:
   reach the LLM as data
 """
 
+import re
 from typing import Any
 
 import httpx
@@ -36,10 +37,17 @@ from sec_recon_agent.mcp_server.effects import declared_tool
 from sec_recon_agent.mcp_server.errors import (
     MalformedOsvPayloadError,
     OsvConnectionError,
+    OsvRateLimitError,
     OsvRequestError,
     OsvServerError,
 )
 from sec_recon_agent.mcp_server.models import (
+    FEED_VERSION_CHARS,
+    FEED_VERSION_PATTERN,
+    OSV_ID_CHARS,
+    OSV_ID_PATTERN,
+    OSV_SEVERITY_CHARS,
+    OSV_SEVERITY_PATTERN,
     OSV_SUMMARY_CHARS,
     OsvEcosystem,
     OsvScanResult,
@@ -47,7 +55,12 @@ from sec_recon_agent.mcp_server.models import (
     PackageNameStr,
     PackageVersionStr,
 )
-from sec_recon_agent.mcp_server.security import fence_untrusted
+from sec_recon_agent.mcp_server.security import (
+    as_list,
+    fence_untrusted,
+    reference_urls,
+    whole_identifier,
+)
 from sec_recon_agent.observability import get_tracer
 
 log = structlog.get_logger()
@@ -63,10 +76,12 @@ OSV_MAX_BYTES = 4 * 1024 * 1024
 
 MAX_VULNS_RETURNED = 100
 MAX_ALIASES_RETURNED = 20
-MAX_ALIAS_LEN = 60
 MAX_REFERENCES_RETURNED = 20
 SUMMARY_MAX_CHARS = OSV_SUMMARY_CHARS
-SEVERITY_MAX_CHARS = 120
+
+_ID_RE = re.compile(OSV_ID_PATTERN)
+_SEVERITY_RE = re.compile(OSV_SEVERITY_PATTERN)
+_VERSION_RE = re.compile(FEED_VERSION_PATTERN)
 
 
 def _coerce_str(value: Any, max_len: int) -> str | None:
@@ -78,6 +93,10 @@ def _coerce_str(value: Any, max_len: int) -> str | None:
     return stripped[:max_len]
 
 
+def _version(value: object) -> str | None:
+    return whole_identifier(value, _VERSION_RE, FEED_VERSION_CHARS)
+
+
 def _extract_summary(vuln: dict[str, Any]) -> str | None:
     """Prefer the short summary; fall back to a truncated `details` when OSV
     omits it (common for PYSEC entries). Both are upstream free text."""
@@ -87,11 +106,22 @@ def _extract_summary(vuln: dict[str, Any]) -> str | None:
     return _coerce_str(vuln.get("details"), SUMMARY_MAX_CHARS)
 
 
+def _signal_list(vuln: dict[str, Any], key: str) -> list[Any]:
+    """`aliases` and `severity` carry signals: the CVE the gate enriches an
+    advisory by, and the severity it ranks it by. Present and not a list,
+    either is a malformed payload, not an empty list: skipped, the advisory
+    would stay and its verdict drop without a trace."""
+    value = vuln.get(key)
+    if value is not None and not isinstance(value, list):
+        raise MalformedOsvPayloadError(f"OSV advisory field '{key}' was not a list")
+    return value or []
+
+
 def _extract_aliases(vuln: dict[str, Any]) -> list[str]:
     aliases: list[str] = []
     seen: set[str] = set()
-    for alias in vuln.get("aliases", []) or []:
-        value = _coerce_str(alias, MAX_ALIAS_LEN)
+    for alias in _signal_list(vuln, "aliases"):
+        value = whole_identifier(alias, _ID_RE, OSV_ID_CHARS)
         if value is None or value in seen:
             continue
         seen.add(value)
@@ -104,11 +134,12 @@ def _extract_aliases(vuln: dict[str, Any]) -> list[str]:
 def _extract_severity(vuln: dict[str, Any]) -> str | None:
     """OSV encodes severity as a list of {type, score} where score is a CVSS
     vector string. Surface the first well-formed score verbatim; downstream
-    consumers can parse the vector if they need a numeric value."""
-    for entry in vuln.get("severity", []) or []:
+    consumers can parse the vector if they need a numeric value. Whole or
+    not at all: a vector cut at a length cap no longer parses."""
+    for entry in _signal_list(vuln, "severity"):
         if not isinstance(entry, dict):
             continue
-        score = _coerce_str(entry.get("score"), SEVERITY_MAX_CHARS)
+        score = whole_identifier(entry.get("score"), _SEVERITY_RE, OSV_SEVERITY_CHARS)
         if score is not None:
             return score
     return None
@@ -125,9 +156,12 @@ def _extract_introduced_fixed(
     whose package name matches the one we queried (case-insensitive). Within
     those, OSV events are a flat list like `[{"introduced": "0"}, {"fixed":
     "1.2.3"}]`; we take the first of each.
+
+    An `affected`, `ranges` or `events` that is not a list is skipped: the
+    advisory stays, with no version boundaries.
     """
     target = package_name.lower()
-    for aff in vuln.get("affected", []) or []:
+    for aff in as_list(vuln.get("affected")):
         if not isinstance(aff, dict):
             continue
         pkg = aff.get("package")
@@ -136,44 +170,32 @@ def _extract_introduced_fixed(
             continue
         introduced: str | None = None
         fixed: str | None = None
-        for rng in aff.get("ranges", []) or []:
+        for rng in as_list(aff.get("ranges")):
             if not isinstance(rng, dict):
                 continue
-            for event in rng.get("events", []) or []:
+            for event in as_list(rng.get("events")):
                 if not isinstance(event, dict):
                     continue
                 if introduced is None:
-                    introduced = _coerce_str(event.get("introduced"), 100)
+                    introduced = _version(event.get("introduced"))
                 if fixed is None:
-                    fixed = _coerce_str(event.get("fixed"), 100)
+                    fixed = _version(event.get("fixed"))
         if introduced is not None or fixed is not None:
             return introduced, fixed
     return None, None
 
 
 def _extract_references(vuln: dict[str, Any]) -> list[str]:
-    """Return advisory URLs. Filter to http(s) strings so a malformed entry
-    cannot blow up HttpUrl validation on the whole result."""
-    refs: list[str] = []
-    seen: set[str] = set()
-    for ref in vuln.get("references", []) or []:
-        if not isinstance(ref, dict):
-            continue
-        url = ref.get("url")
-        if not isinstance(url, str):
-            continue
-        url = url.strip()
-        if not url.lower().startswith(("http://", "https://")) or url in seen:
-            continue
-        seen.add(url)
-        refs.append(url)
-        if len(refs) >= MAX_REFERENCES_RETURNED:
-            break
-    return refs
+    """Return advisory URLs. Only a string that validates as an http(s) URL
+    is kept, so a malformed entry cannot blow up HttpUrl validation on the
+    whole result (and, under the gate, the whole run)."""
+    return reference_urls(vuln.get("references"), MAX_REFERENCES_RETURNED)
 
 
 def _parse_vuln(raw: dict[str, Any], package_name: str) -> OsvVuln | None:
-    vuln_id = _coerce_str(raw.get("id"), 100)
+    """One advisory, or None when its id is not a usable identifier: the id
+    reaches the model unfenced and names the finding in the gate's exports."""
+    vuln_id = whole_identifier(raw.get("id"), _ID_RE, OSV_ID_CHARS)
     if vuln_id is None:
         return None
     introduced, fixed = _extract_introduced_fixed(raw, package_name)
@@ -214,6 +236,10 @@ async def _osv_query(package_name: str, ecosystem: str, version: str) -> dict[st
         raise OsvRequestError(f"OSV request landed on unexpected host: {final_host}")
     if resp.status_code >= 500:
         raise OsvServerError(f"OSV returned HTTP {resp.status_code}")
+    if resp.status_code == 429:
+        # Same message as any other 4xx, its own type: a rate limit is about
+        # OSV's availability, not about the package that was asked for.
+        raise OsvRateLimitError(f"OSV returned HTTP {resp.status_code}")
     if resp.status_code != 200:
         raise OsvRequestError(f"OSV returned HTTP {resp.status_code}")
     if resp.content is not None and len(resp.content) > OSV_MAX_BYTES:
@@ -271,20 +297,26 @@ async def osv_lookup(
         if not isinstance(raw_vulns, list):
             raise MalformedOsvPayloadError("OSV 'vulns' field was not a list")
 
-        truncated = len(raw_vulns) > MAX_VULNS_RETURNED
+        # OSV pages long answers: a `next_page_token` means it holds advisories
+        # this single request did not return, however few came back here.
+        truncated = len(raw_vulns) > MAX_VULNS_RETURNED or bool(payload.get("next_page_token"))
         vulns: list[OsvVuln] = []
         for raw in raw_vulns[:MAX_VULNS_RETURNED]:
-            if not isinstance(raw, dict):
+            parsed = _parse_vuln(raw, package_name) if isinstance(raw, dict) else None
+            if parsed is None:
+                # An advisory OSV sent and this result does not carry: the
+                # list is incomplete, and must not read as a clean answer.
+                truncated = True
                 continue
-            parsed = _parse_vuln(raw, package_name)
-            if parsed is not None:
-                vulns.append(parsed)
+            vulns.append(parsed)
 
         result = OsvScanResult(
             package=package_name,
             ecosystem=ecosystem,
             version=version,
-            is_vulnerable=bool(vulns),
+            # What OSV answered, not what survived validation: a reply whose
+            # only advisories were dropped is not a clean one.
+            is_vulnerable=bool(raw_vulns),
             vulnerabilities=vulns,
             truncated=truncated,
         )

@@ -27,6 +27,7 @@ frontend/src/
 │   ├── docs/page.tsx            # in-app docs: doc rail + rendered panel + on-page TOC + search
 │   ├── guide/page.tsx           # master-detail explainer: hash-driven rail + one panel at a time
 │   ├── r/page.tsx               # shared-report viewer: decodes a report from the URL fragment
+│   ├── r/error.tsx              # error boundary: a link the view cannot render reads "Could not read"
 │   ├── globals.css              # Tailwind directives + the dual-theme CSS-variable tokens
 │   └── api/
 │       ├── triage/route.ts      # SSE proxy to http://agent-api:8000/v1/triage
@@ -43,7 +44,7 @@ frontend/src/
 │   ├── triage-form.tsx          # textarea + example chips + Triage/Stop buttons
 │   ├── progress-stream.tsx      # ordered list of node events with in-flight spinner
 │   ├── triage-report-view.tsx   # TriageReport card: SSVC ladder, coverage strip, CVEs, exports
-│   ├── ssvc-decision-trace.tsx  # static mirror of the 8 ssvc.py rules, fired rule lit up
+│   ├── ssvc-decision-trace.tsx  # the 8 ssvc.py rules as a ladder (lib/ssvc-rules.ts), fired rule lit up
 │   ├── provenance-note.tsx      # three-lane authority note (deterministic / model / feed)
 │   ├── history-sidebar.tsx      # localStorage-backed run list (lg+ viewports)
 │   ├── icons/github-logo.tsx    # inline SVG (lucide v1 dropped brand icons)
@@ -75,6 +76,9 @@ frontend/src/
     ├── scorecard.ts             # aggregations for /scorecard, mirrors eval/metrics.py
     ├── markdown-export.ts       # TriageReport -> Markdown / JSON download helpers
     ├── permalink.ts             # gzip+base64url a {query, report} envelope into a URL fragment
+    ├── shared-report.ts         # decodes a /r fragment as untrusted input: caps + field-by-field validation
+    ├── ssvc-rules.ts            # the one frontend mirror of the ssvc.py rule table + the /r consistency check
+    ├── external-link.ts         # host allowlist for report reference links (NVD, MITRE ATT&CK)
     ├── commands.ts              # static 61-command registry for the palette
     ├── guide-data.ts            # guide SECTIONS (sections + external refs), shared with the palette
     ├── audit.ts                 # loads /v1/audit (demo audit.json snapshot or /api/audit proxy)
@@ -117,21 +121,34 @@ On submit, `run()` creates a `HistoryEntry`, `add()`s it to the sidebar, then dr
 
 ## SSE wire protocol (browser to Next.js to FastAPI)
 
-The browser never talks to FastAPI directly. Three hops:
+The browser never talks to FastAPI directly. Three hops, and one fixed event grammar: `started`, any number of `node`, then either `final` and `usage` or a single `error`.
 
+```mermaid
+sequenceDiagram
+    accTitle: SSE wire protocol
+    accDescr: The browser posts to the Next.js route, which posts to FastAPI and attaches the API key server-side. The response is an event stream passed through unchanged: started, repeated node events, then final and usage on success, or an error event on failure.
+
+    participant B as Browser<br/>lib/sse.ts
+    participant N as Next.js<br/>/api/triage
+    participant F as FastAPI<br/>/v1/triage
+
+    B->>N: POST {"query": ...}
+    N->>F: POST {"query": ...} + Bearer key, if set
+    F-->>N: 200 text/event-stream
+    N-->>B: same stream, unchanged
+    F--)B: started
+    loop per agent step
+        F--)B: node
+    end
+    alt run completes
+        F--)B: final (TriageReport)
+        F--)B: usage
+    else run fails
+        F--)B: error
+    end
 ```
-Browser            Next.js (/api/triage)          FastAPI (/v1/triage)
-   │                       │                              │
-   │  POST {"query":...}   │                              │
-   │---------------------> │                              │
-   │                       │  POST {"query":...}          │
-   │                       │ ---------------------------> │
-   │                       │                              │
-   │                       │  text/event-stream chunks    │
-   │                       │ <--------------------------- │
-   │  text/event-stream    │                              │
-   │ <-------------------- │                              │
-```
+
+A refusal arrives before the stream exists: the route relays FastAPI's status code (401, 422, 429, 503) as a JSON body, so those paths never produce an `error` event.
 
 The Next.js route (`src/app/api/triage/route.ts`) is a passthrough: it reads the upstream `ReadableStream` and returns it as the response body. SSE headers (`Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`) are set explicitly so reverse proxies (CDN, nginx) do not buffer the stream.
 
@@ -140,10 +157,10 @@ The browser-side parser (`lib/sse.ts`) uses `fetch()` + `ReadableStream` rather 
 Event payloads emitted by the backend:
 
 ```
-event: started        data: {"query": "..."}
+event: started        data: {"query": "...", "model": null}
 event: node           data: {"node": "UserPromptNode" | "ModelRequestNode" | "CallToolsNode" | "End"}
-event: final          data: TriageReport (full JSON, incl. the server-stamped SSVC verdict + signal coverage)
-event: usage          data: {"input_tokens": N, "output_tokens": N, "requests": N}   # after final
+event: final          data: TriageReport (full JSON, incl. the server-stamped SSVC verdict and grounding assessment)
+event: usage          data: {"input_tokens": N, "output_tokens": N, "requests": N, "cache_read_tokens": N, "cache_write_tokens": N}   # after final
 event: error          data: {"type": "...", "message": "..."}
 ```
 
@@ -153,7 +170,7 @@ event: error          data: {"type": "...", "message": "..."}
 
 `CVEDetail.description` and similar free-text fields come back from the backend wrapped with `<UNTRUSTED_CONTENT>...</UNTRUSTED_CONTENT>` markers (see `src/sec_recon_agent/mcp_server/security.py` and the threat model in [`design.md`](design.md)).
 
-The frontend strips the markers for display and renders the body inside a `border-l-2 muted` quote block with a small label "NVD description (untrusted vendor text)" above it. The label is the visible signal that the text is vendor-authored; the styling visually de-emphasizes it relative to the agent's own summary. The raw markers are never shown to the operator.
+The frontend strips the markers for display and renders the body inside a `border-l-2 muted` quote block with a small label "Feed description (untrusted, copied by the model)" above it. The label marks the text as fenced feed prose the model copied, and nothing checks the copy; the styling visually de-emphasizes it relative to the agent's own summary. The raw markers are never shown to the operator.
 
 If a field is not fenced (some upstream sources do not have free text), it renders inline like normal copy.
 
@@ -170,8 +187,8 @@ Reports restored from pre-grounding localStorage history or permalinks have no `
 
 Four additions make the report explain itself rather than assert a verdict:
 
-- **SSVC decision trace** (`ssvc-decision-trace.tsx`, a `Show decision trace` disclosure under the verdict, closed by default). A static mirror of the eight first-match-wins rules in `agent/ssvc.py::decide_for_signals`, in evaluation order, each with its plain-language condition and the mono predicate that guards it. The fired rule (`ssvc.rule`) is lit up as `matched`; the rules above it read `not matched` (evaluated, condition false) and the rules below read `not reached` (first-match short-circuits before them). That turns an opaque `rule: high-severity-no-exploitation` into the actual path the engine walked for the driving CVE. The table is a deliberate duplicate of the backend rules (same convention as the hero's `CASES` and the report's `SSVC_ORDER`): a comment names `agent/ssvc.py` as the authority, and a new or reordered rule there must update this table. When `ssvc.rule` is the `no-cves` sentinel, every rule reads `not evaluated` and a note explains the default-Track fall-through.
-- **Provenance note** (`provenance-note.tsx`, a `Provenance` disclosure before the reasoning chain). Three lanes stating who authored what: **deterministic** (SSVC verdict, grounding verification - fixed code stamped after the model returns), **model-authored** (summary, recommended action, confidence, reasoning chain - the LLM, constrained to the typed schema and grounded in the tool returns), **external feed data** (CVE/CVSS/CWE, KEV+EPSS, exploit signals, ATT&CK, verbatim from the feeds, free text fenced). The closing line is the injection-resistance thesis: a prompt injection that fully persuades the model still cannot move the verdict from Act to Track, because the model does not hold that pen - the deterministic lane does. The same note ships in the Markdown export.
+- **SSVC decision trace** (`ssvc-decision-trace.tsx`, a `Show decision trace` disclosure under the verdict, closed by default). A static mirror of the eight first-match-wins rules in `agent/ssvc.py::decide_for_signals`, in evaluation order, each with its plain-language condition and the mono predicate that guards it. The fired rule (`ssvc.rule`) is lit up as `matched`; the rules above it read `not matched` (evaluated, condition false) and the rules below read `not reached` (first-match short-circuits before them). That turns an opaque `rule: high-severity-no-exploitation` into the actual path the engine walked for the driving CVE. The table is a deliberate duplicate of the backend rules (same convention as the hero's `CASES` and the report's `SSVC_ORDER`) and lives once, in `lib/ssvc-rules.ts`, where each rule also carries its predicate: a comment names `agent/ssvc.py` as the authority, and both sides run the vectors in `tests/fixtures/ssvc_vectors.json`, so a rule, an order, an outcome or an EPSS cut that changes on one side fails a test until the other follows. When `ssvc.rule` is the `no-cves` sentinel, every rule reads `not evaluated` and a note explains the default-Track fall-through.
+- **Provenance note** (`provenance-note.tsx`, a `Provenance` disclosure before the reasoning chain). Three lanes stating who authored what: **deterministic** (SSVC verdict, grounding verification - fixed code stamped after the model returns), **model-authored** (summary, severity, affected products, ATT&CK names, tactics and mitigations, recommended action, confidence, signal coverage, reasoning chain - written by the LLM from the tool returns, constrained to the typed schema, not re-checked by code), **external feed data** (CVE id, CVSS score, KEV + due date, ransomware flag, EPSS, public exploit, ATT&CK ids - copied by the model from the tool returns and re-checked by the grounding verifier, though a value left blank, such as a missing CVSS score, is not flagged; free text fenced, a copied description not re-checked). The closing line is the injection-resistance thesis: a prompt injection that fully persuades the model still cannot pull the verdict below what the KEV, EPSS and exploit returns call for, even by leaving a CVE out, because the model does not hold that pen - the deterministic lane does; the injection can still steer which tools run, and where no tool returned a signal the verdict goes without it or takes the model's value and says so. The same note ships in the Markdown export.
 - **Radix tooltips** (`ui/tooltip.tsx`: `Tooltip` + `InfoTip`, mounted once via `TooltipProvider` in `providers.tsx`). The load-bearing glosses - the `deterministic · server-computed` chip, the grounding badge, the coverage feeds, the confidence-vs-grounding distinction - moved off the native `title=` attribute (invisible to keyboard and touch, unstyled, browser-truncated) onto an accessible tooltip with a focusable trigger, ESC-dismiss, and content that wraps in the design tokens. The dense per-CVE badge titles stay on `title=` deliberately (numerous, inline, tolerable) - the conversion is scoped to the trust cluster, not exhaustive.
 - **Report -> guide bridges.** Each signal-coverage feed chip is a link to the guide section that explains it (`kev -> #kev`, `epss -> #epss`, `nvd`/`semantic_search -> #cve-nvd`, `osv -> #osv`, `attack -> #attack`; `exploit` has no dedicated section, so no link) with the gloss in its tooltip; the CVEs and ATT&CK headers carry `What is...` links too. A live signal is one click from its background.
 
@@ -179,10 +196,42 @@ Four additions make the report explain itself rather than assert a verdict:
 
 Every report card carries three exports plus a share link, all client-side with zero new dependencies:
 
-- **Export .md** builds a Markdown document (severity / confidence header, summary, recommended action, per-CVE details with KEV / ransomware / EPSS, ATT&CK techniques with mitigations, the grounding verification, the full reasoning chain) and triggers a browser download (`lib/markdown-export.ts`). No backend route.
-- **Raw JSON** downloads the `TriageReport` as returned, verdict and coverage included.
+- **Export .md** builds a Markdown document (severity / confidence header, summary, recommended action, per-CVE details with KEV / ransomware / EPSS, ATT&CK techniques with mitigations, the grounding verification, the full reasoning chain) and triggers a browser download (`lib/markdown-export.ts`). No backend route. Free text is escaped and reference URLs are derived from the validated ids, so model-written Markdown cannot auto-fetch an image in a preview or forge a section.
+- **Raw JSON** downloads the `TriageReport` as returned, verdict and coverage included. On `/r` the file is not a bare report: it is wrapped as `{"source": "shared-permalink-unverified", "report": ...}`, which the `sec-recon-export` CLI refuses.
 - **Export PDF** calls `window.print()` with an `@media print` stylesheet in `globals.css` that scopes visibility to the report block, hides the chrome, and forces an A4 light-on-white layout; the user picks "Save as PDF" in the system dialog. Native multi-page.
-- **Copy link** gzip-encodes a `{v, query, report}` envelope into the URL fragment (`lib/permalink.ts`); `/r` decodes it locally and shows the originating query above the report (P8), so a shared verdict carries what was asked. The decode is backward-compatible: a pre-envelope link (a bare `TriageReport`) is detected by shape and still renders, without a query block. The query is capped (`SHARED_QUERY_MAX`, truncation marked) so a large SBOM/Nmap query never sinks an otherwise-shareable report. The fragment never reaches a server; past the size cap the whole link falls back to suggesting the JSON export. The minted URL is basePath-aware (`NEXT_PUBLIC_BASE_PATH`), so links copied on the Pages demo point inside the project sub-path.
+- **Copy link** gzip-encodes a `{v, query, report}` envelope into the URL fragment (`lib/permalink.ts`); `/r` decodes it locally and shows the originating query above the report (P8), so a shared verdict carries what was asked. The decode is backward-compatible: a pre-envelope link (a bare `TriageReport`) is detected by shape and still renders, without a query block. The query is capped (`SHARED_QUERY_MAX`, truncation marked) so a large SBOM/Nmap query never sinks an otherwise-shareable report. The fragment never reaches a server; past the size cap the whole link falls back to suggesting the JSON export. Reading a link treats it as hostile input (`lib/shared-report.ts`): the fragment and the decompressed size are capped, decompression streams with a byte counter so a gzip bomb aborts, and the report is rebuilt field by field against a mirror of `agent/schema.py`. Anything else lands on the "Could not read" state. `npm run test:contracts` pins this in CI. The minted URL is basePath-aware (`NEXT_PUBLIC_BASE_PATH`), so links copied on the Pages demo point inside the project sub-path.
+
+### Where a rendered report comes from
+
+One report view, three sources. A live run and a demo capture both carry stamps a server produced. A permalink carries whatever its fragment says, and anyone can edit a fragment, so the `/r` route and everything exported from it mark the report as an unverified claim.
+
+```mermaid
+flowchart LR
+    accTitle: Report sources and their trust
+    accDescr: The report view renders three sources. A live run arrives over the proxied SSE stream with server stamps. A demo capture is a committed real SSE recording replayed in the browser. A shared link is decoded from the URL fragment locally, and the view marks it as an unverified claim.
+
+    LIVE["live run<br/>/api/triage stream"] -->|"stamped by the server"| VIEW["report view"]
+    DEMO["demo build<br/>committed real SSE captures"] -->|"stamped at capture time"| VIEW
+    LINK["shared link<br/>/r URL fragment, decoded locally"] -->|"editable by anyone"| MARK["marked as<br/>an unverified claim"]
+    MARK --> VIEW
+
+    classDef code fill:#0F766E,stroke:#0F766E,color:#F7F9FA
+    classDef attend fill:#A85200,stroke:#A85200,color:#F7F9FA
+    class LIVE,DEMO code
+    class MARK attend
+```
+
+### Consistency check on a shared verdict
+
+On `/r` the verdict is whatever the link says, so the page compares it with the one thing it can compute: the rule table applied to the CVE signal fields the same link carries (`lib/ssvc-rules.ts`: `recomputeVerdict` mirrors `decide_for_signals` and the most-urgent-wins reduction, `checkSharedVerdict` compares decision, rule and driving CVE). Each signal is read the way the claimed verdict says the server read it. For every signal but severity that is the report field. For severity it follows `_derive_signals`: a verdict with basis `evidence` or `mixed` is recomputed from the band of the CVE's `cvss_v3_score` (no severity when the score is missing), unless it names `<CVE-ID>:severity` in `unverified_signals`; a `report` verdict, and a capture older than `basis`, is recomputed from the model-written `severity`. A note under the verdict, inside the printed block, gives one of three outcomes, and the Markdown export carries the same words:
+
+- **Consistent with the signals in this link.** The claimed verdict is what the table gives for the link's own fields. Muted, no success mark, and the note says the link wrote those fields too.
+- **Mismatch.** The note states the claimed decision, what the link's own fields give, and which of the two is more urgent, in words. A claim lower than the recomputed verdict (a KEV + ransomware CVE claimed as Track) reads "Dangerous mismatch" in the destructive hue and says not to rely on the claimed verdict. A claim that is higher, or that reaches the same decision by another rule or CVE, reads "Mismatch" as a warning.
+- **The signals in this link do not determine the verdict.** The link has no verdict, or its verdict names a driving CVE the report does not list and that claim is one a server can make: a verdict that says it had a trajectory (basis `evidence` or `mixed`; with none the server never looks past the listed CVEs), strictly more urgent than what the listed fields give, by a rule `omitted_cves` lets an omitted CVE bring (Attend or higher, or Track* on EPSS). No mismatch is called; the note says why and what the listed fields give on their own.
+
+`unverified_signals` does not excuse a verdict from the comparison: it names the signals the server took from the report fields, which are the fields a link carries. An unlisted driver does not either, outside the one shape above: the server reduces the listed CVEs first and keeps the first on a tie, so a verdict that names an unlisted driver and sits at or below what the listed fields give is one no server emits, and it is compared like the rest. One exception remains. Severity is the one signal with two sources, and the link picks between them: `basis` and a `<CVE-ID>:severity` entry in `unverified_signals` are its own words. Where one of a CVE's model-written `severity` and the band of its `cvss_v3_score` is high or critical and the other is not (a missing score is neither), a link can switch the source without touching a CVE field, move a Track* held only by `high-severity-no-exploitation` on such CVEs down to Track, and read as consistent. That is its whole reach: one step, Track* to Track, because every rule above reads fields with a single source. `scripts/ssvc-rules.test.mjs` pins both directions of the switch as a known limit.
+
+What it catches: a downgrade that leaves the signals in place, apart from the severity exception above. What it does not: a forgery that rewrites its signals too passes as consistent, which is why the label never says more than that; a link can claim any verdict above its listed fields through an unlisted driving CVE and get "do not determine", which raises urgency and never lowers it; and a real server verdict can disagree with its own report fields, because the server decides from tool returns, which a link does not carry. Grounding lets some of these drifts through; two kinds are known. A nullable signal the model left blank is not checked at all (`cvss_v3_score`, `known_ransomware_use`, `epss_probability`, `epss_percentile`): the link then carries less than the tools returned, which can only lower what its fields give, so it reads as a plain "Mismatch" at most and never as "Dangerous mismatch". An EPSS value written on the other side of a cut is the kind that can read "Dangerous mismatch": the verifier accepts a probability or percentile within `EPSS_TOLERANCE` (0.01) of the tool's, and the cuts sit at 0.10 and 0.50 on the probability and 0.95 on the percentile. Take a CVE with no KEV entry, no public exploit, a CVSS score under 7.0 and an EPSS probability under 0.10, whose tool percentile of 0.944 the report gives as 0.95: the difference passes grounding, the server decided Track by `baseline` from 0.944, and the link's fields give Attend by `high-epss`, which is more urgent than the claimed Track. A mismatch is therefore a reason not to rely on the verdict, not proof of forgery. A live report shows none of this: its verdict is the server's. The mirror is pinned by behaviour, not by text: `tests/fixtures/ssvc_vectors.json` holds signal tuples, multi-CVE reductions and whole runs with the verdict each must get, and both `tests/agent/test_ssvc_vectors.py` (against `agent/ssvc.py`) and `scripts/ssvc-rules.test.mjs` (against the mirror, in `npm run test:contracts`) run it. The node test also pins that every committed demo capture reads as consistent.
 
 ## Command palette
 
@@ -190,13 +239,15 @@ Every report card carries three exports plus a share link, all client-side with 
 
 The registry is a static module (`lib/commands.ts`); context-dependent commands gate through a `visible(ctx)` predicate rather than conditional construction, so the filter always sees a stable item set. Section and reference commands consume the same `lib/guide-data.ts` the guide page renders from - one source, no drift. The binding is platform-split on purpose: registering `Ctrl+K` on macOS too would hijack readline kill-line inside the triage textarea.
 
+On `/r` the report on screen comes from the link, while the triage context still holds the visitor's own history selection: it survives in-app navigation, for example Back from `/triage`. The palette context carries no selection there (the provider drops it on `/r`), and the registry guards the same route again. Copy link and the .md / JSON exports are hidden, because they would export the visitor's own last triage and its query; the page's own buttons act on the shared report and carry the unverified marking. PDF, grounding and trace only drive the page, so on `/r` they are listed from what the page renders (`ctx.pageHas`: the target element is in the DOM when the palette opens), not from the selection. `scripts/commands.test.mjs` pins this in `npm run test:contracts`.
+
 Fuzzy matching and combobox accessibility come from `cmdk`; the dialog shell is composed from `@radix-ui/react-dialog` directly (see the decisions log for why not cmdk's built-in dialog).
 
 ## In-app documentation
 
 The `/docs` route renders the project's own markdown documentation inside the app, in the same design system, with cross-document search. The heavy lifting happens at **build time**, not in the browser: `frontend/scripts/gen-docs.mjs` turns each markdown file into `lib/docs-generated.json` through a `unified` pipeline (GFM tables, `rehype-slug` heading anchors, `rehype-highlight` syntax highlighting, a `rehype-sanitize` allowlist, plus local plugins that strip decorative images / badges, swap ` ```mermaid ` fences for `.docs-mermaid` placeholders, and wrap tables in horizontal-scroll containers). It also extracts a title, a purpose blurb, and a per-section index (heading id + prose) used by search. Every one of those dependencies is a **devDependency**, so the client ships no markdown parser and no highlighter - only the generated HTML.
 
-**The corpus is assembled by discovery, not by an allowlist (P9).** Every tracked markdown file across `docs/`, the repo root, and `examples/` is a candidate; each candidate must be assigned to a group in `gen-docs.mjs` (with a short rail label) or listed in `EXCLUDE_BASENAMES`. A file that is present but unconfigured **fails the build**, so a new doc cannot be silently dropped and `examples/triage_walkthrough.md` is closed by construction rather than by memory. The two documented exclusions are `CLAUDE.md` (untracked, so present locally but absent in CI - ingesting it would flap the freshness gate) and `SCORECARD.md` (already the `/scorecard` route and a `make scorecard` artifact). The README is surfaced as the **Overview** and is the landing document (far lighter than `design.md`'s 72 KB first-paint); its shields.io badges and demo GIF are dropped in-app by the image strip but stay on the GitHub README. Each doc carries its repo-relative `path` (`README.md`, `docs/design.md`, `examples/triage_walkthrough.md`), shown in the panel header and used for the GitHub link.
+**The corpus is assembled by discovery, not by an allowlist (P9).** Every tracked markdown file across `docs/`, the repo root, and `examples/` is a candidate; each candidate must be assigned to a group in `gen-docs.mjs` (with a short rail label) or listed in `EXCLUDE_BASENAMES`. A file that is present but unconfigured **fails the build**, so a new doc cannot be silently dropped and `examples/triage_walkthrough.md` is closed by construction rather than by memory. The two documented exclusions are `CLAUDE.md` (untracked, so present locally but absent in CI - ingesting it would flap the freshness gate) and `SCORECARD.md` (already the `/scorecard` route and a `make scorecard` artifact). The README is surfaced as the **Overview** and is the landing document (far lighter than `design.md`'s 72 KB first-paint); its shields.io badges and screenshot are dropped in-app by the image strip but stay on the GitHub README. Each doc carries its repo-relative `path` (`README.md`, `docs/design.md`, `examples/triage_walkthrough.md`), shown in the panel header and used for the GitHub link.
 
 The generator's output is a pure function of the corpus content **and** of the fixed group order (never of `readdir` order, which is filesystem-dependent), and it is committed: the frontend Docker build context is `frontend/` only, so `../docs` is absent there and the build reuses the committed JSON. Where `docs/` *is* present (local dev, CI, the Pages build) `prebuild` / `predev` / `build:demo` regenerate it, and a CI step (`ci-frontend.yml`) regenerates and `git diff --exit-code`s the JSON to fail on drift.
 
@@ -350,6 +401,6 @@ npm run build        # production build
 | Radix tooltips scoped to the trust cluster, not every `title=` (P8) | The load-bearing glosses (the `deterministic` chip, grounding badge, coverage feeds, confidence-vs-grounding) carry the trust narrative and must be reachable by keyboard and touch, which `title=` is not; converting exactly those, plus an `InfoTip` affordance that makes the explanation *discoverable* (a visible dot, unlike an invisible `title`), is the glass-box win. The ~20 dense per-CVE badge `title=`s stay native - converting all of them bloats the diff and the inline badge row for marginal gain | Converting every `title=` (large diff, denser badge rows, no trust payoff on `affected products`); leaving all glosses on `title=` (fails keyboard/touch on the pieces that carry the argument); a custom tooltip (Radix already solves collision, focus, dismiss, portal) |
 | Permalink carries a `{v, query, report}` envelope, backward-compatible (P8) | A shared verdict without the question that produced it is half a report; wrapping the payload in a versioned envelope adds the query while a shape-detecting decode still reads every pre-envelope link. The query is capped and truncation-marked so a large SBOM/Nmap paste degrades the query, not the whole share | Bumping to a new fragment key (`#r2=`) and orphaning old links; embedding the full uncapped query (a big paste would blow the size cap and lose the entire permalink); a separate query fragment param (two things to keep in sync vs one self-describing envelope) |
 | Docs corpus by discovery, unconfigured = build failure (P9) | The old allowlist silently skipped anything unlisted, so `examples/triage_walkthrough.md` sat orphaned and any new doc could vanish unnoticed. Discovery across `docs/` + root + `examples/` with a fail-on-unconfigured gate makes the corpus self-maintaining: a present doc must be grouped or explicitly excluded, closing orphans by construction. Output stays driven by the fixed group order (not `readdir`) so the freshness diff is byte-stable across machines | Keeping the curated allowlist (the orphan and the silent-drop failure mode were its direct cost); auto-grouping every discovered file (loses the deliberate rail grouping and short labels); discovering at runtime (would ship a parser and lose the build-time freshness guarantee) |
-| README surfaced as the Overview + `/docs` landing (P9) | `design.md` (72 KB) was the heaviest first-paint as the default doc; the README is the natural orientation document and far lighter, so it becomes the Overview at the top of the rail and the default. Its badges and demo GIF are stripped in-app (no doc uses raster images for content) but kept on GitHub, where the CI/license badges earn their place on the repo landing | Editing the README source to drop badges/GIF (degrades the GitHub landing for an in-app concern); a bespoke short intro doc (a second thing to keep in sync with the README); leaving `design.md` as the default (the 72 KB first-paint the move exists to fix) |
+| README surfaced as the Overview + `/docs` landing (P9) | `design.md` (72 KB) was the heaviest first-paint as the default doc; the README is the natural orientation document and far lighter, so it becomes the Overview at the top of the rail and the default. Its badges and screenshot are stripped in-app (no doc uses raster images for content) but kept on GitHub, where the CI/license badges earn their place on the repo landing | Editing the README source to drop badges/screenshot (degrades the GitHub landing for an in-app concern); a bespoke short intro doc (a second thing to keep in sync with the README); leaving `design.md` as the default (the 72 KB first-paint the move exists to fix) |
 | Completeness gate: dead cross-link + unresolved href + a11y/overflow sweep (P12) | The clarity program added cross-links (P10) and a wider corpus (P9) that no check validated, and the responsive verification was a macOS-only manual ritual that let two classic-scrollbar overflows ship. Two browser-free gates (corpus cross-links in `gen-docs`, exported hrefs in `check-links`) plus a committed Playwright/axe sweep make all three blocking pre-merge | Trusting the manual pre-push pass (exactly what let the P6-class header overflow and the 360 px chart flash reach the live site); a DOM-based cross-link check (the export server-renders only the default doc, so it cannot see the other docs' links - build time is the only place the whole graph exists) |
 | Playwright installed ephemerally in CI, not a `package.json` dep (P12) | The browser binary is heavy and only one job needs it; a `--no-save` install in `ci-frontend-e2e.yml` keeps `npm ci` in the type-check/build and Pages-deploy jobs lean and leaves the lockfile untouched, while the sweep script stays committed and runnable locally | Declaring `playwright` + `@axe-core/playwright` as devDependencies (drags the install into every job and churns the lockfile); keeping the sweep in the session scratchpad (the ritual that let the overflows slip) |

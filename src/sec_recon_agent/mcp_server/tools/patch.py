@@ -15,97 +15,88 @@ case where the vendor published a fixed version, and the agent already
 hits NVD via the shared rate-limited client, so we stay on one source.
 """
 
+import re
 from typing import Any
 
 import httpx
 import structlog
 
 from sec_recon_agent.mcp_server.effects import declared_tool
-from sec_recon_agent.mcp_server.errors import (
-    CveNotFoundError,
-    MalformedNvdPayloadError,
-)
 from sec_recon_agent.mcp_server.models import (
+    FEED_VERSION_CHARS,
+    FEED_VERSION_PATTERN,
     CveIdStr,
     PatchAvailability,
     PatchEntry,
 )
-from sec_recon_agent.mcp_server.nvd_client import HTTP_TIMEOUT_SECONDS, nvd_get
+from sec_recon_agent.mcp_server.nvd_client import (
+    HTTP_TIMEOUT_SECONDS,
+    extract_references,
+    extract_vuln_status,
+    iter_cpe_matches,
+    nvd_get,
+    parse_cve_envelope,
+    whole_cpe,
+)
+from sec_recon_agent.mcp_server.security import whole_identifier
 from sec_recon_agent.observability import get_tracer
 
 log = structlog.get_logger()
 _tracer = get_tracer()
 
 MAX_PATCH_ENTRIES_RETURNED = 50
-MAX_REFERENCES_RETURNED = 20
+
+_VERSION_RE = re.compile(FEED_VERSION_PATTERN)
 
 
-def _extract_patch_entries(cve: dict[str, Any]) -> list[PatchEntry]:
+def _version(value: object) -> str | None:
+    return whole_identifier(value, _VERSION_RE, FEED_VERSION_CHARS)
+
+
+def _extract_patch_entries(cve: dict[str, Any], cve_id: str) -> tuple[list[PatchEntry], int]:
     """Walk NVD configurations -> nodes -> cpeMatch and emit one
     PatchEntry per match that carries an end-excluding version.
 
     `versionEndExcluding` is the small-print fix marker in NVD:
     "affected: < X". So `X` is the smallest fixed version.
+
+    A match whose CPE is not a whole CPE 2.3 string, or whose fixed version
+    is not a version token, is dropped: both reach the model unfenced, and a
+    truncated one would name another product or release. The second value
+    counts those drops, so "no fix" and "a fix this tool could not read" do
+    not look the same. Only a match with no `versionEndExcluding`, or a blank
+    one, declares no fix and is not counted; any other value that is not a
+    version (a number, a list) is a fix this tool could not read.
+
+    A `configurations`, `nodes` or `cpeMatch` that is present and not a list
+    raises MalformedNvdPayloadError: skipped, it would read as no fix at all.
     """
     entries: list[PatchEntry] = []
+    dropped = 0
     seen: set[tuple[str, str]] = set()
-    for config in cve.get("configurations", []) or []:
-        if not isinstance(config, dict):
+    for match in iter_cpe_matches(cve, strict_for=cve_id):
+        raw_fixed = match.get("versionEndExcluding")
+        if raw_fixed is None or (isinstance(raw_fixed, str) and not raw_fixed.strip()):
             continue
-        for node in config.get("nodes", []) or []:
-            if not isinstance(node, dict):
-                continue
-            for match in node.get("cpeMatch", []) or []:
-                if not isinstance(match, dict):
-                    continue
-                cpe = match.get("criteria")
-                fixed = match.get("versionEndExcluding")
-                if not isinstance(cpe, str) or not isinstance(fixed, str):
-                    continue
-                fixed = fixed.strip()
-                if not fixed:
-                    continue
-                key = (cpe[:400], fixed[:100])
-                if key in seen:
-                    continue
-                seen.add(key)
-                start: str | None = None
-                start_inc = match.get("versionStartIncluding")
-                start_exc = match.get("versionStartExcluding")
-                if isinstance(start_inc, str) and start_inc.strip():
-                    start = start_inc.strip()[:100]
-                elif isinstance(start_exc, str) and start_exc.strip():
-                    start = start_exc.strip()[:100]
-                entries.append(
-                    PatchEntry(
-                        product_cpe=cpe[:400],
-                        fixed_in_version=fixed[:100],
-                        version_range_start=start,
-                    ),
-                )
-                if len(entries) >= MAX_PATCH_ENTRIES_RETURNED:
-                    return entries
-    return entries
-
-
-def _extract_references(cve: dict[str, Any]) -> list[str]:
-    """Return advisory URLs the NVD record lists. Caller binds them to
-    HttpUrl via the Pydantic model."""
-    refs: list[str] = []
-    seen: set[str] = set()
-    for ref in cve.get("references", []) or []:
-        if not isinstance(ref, dict):
+        cpe = whole_cpe(match.get("criteria"))
+        fixed = _version(raw_fixed)
+        if cpe is None or fixed is None:
+            dropped += 1
             continue
-        url = ref.get("url")
-        if not isinstance(url, str):
+        if (cpe, fixed) in seen:
             continue
-        if url in seen:
-            continue
-        seen.add(url)
-        refs.append(url)
-        if len(refs) >= MAX_REFERENCES_RETURNED:
+        seen.add((cpe, fixed))
+        entries.append(
+            PatchEntry(
+                product_cpe=cpe,
+                fixed_in_version=fixed,
+                version_range_start=_version(match.get("versionStartIncluding"))
+                or _version(match.get("versionStartExcluding")),
+            ),
+        )
+        if len(entries) >= MAX_PATCH_ENTRIES_RETURNED:
             break
-    return refs
+    return entries, dropped
 
 
 @declared_tool()
@@ -129,27 +120,22 @@ async def patch_lookup(cve_id: CveIdStr) -> PatchAvailability:
         try:
             async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
                 payload = await nvd_get(client, params={"cveId": cve_id})
+            cve = parse_cve_envelope(payload, cve_id)
+            entries, dropped = _extract_patch_entries(cve, cve_id)
         except Exception as exc:
             span.set_attribute("tool.success", False)
             span.record_exception(exc)
             raise
 
-        vulns = payload.get("vulnerabilities") or []
-        if not vulns:
-            raise CveNotFoundError(cve_id)
-        cve = vulns[0].get("cve")
-        if not isinstance(cve, dict):
-            raise MalformedNvdPayloadError(f"NVD payload missing 'cve' object for {cve_id}")
-
-        entries = _extract_patch_entries(cve)
-        refs = _extract_references(cve)
         has_fix = bool(entries)
 
         result = PatchAvailability(
             cve_id=cve_id,
             has_fix=has_fix,
+            vuln_status=extract_vuln_status(cve),
             fixed_entries=entries,
-            references=refs,
+            dropped_entries=dropped,
+            references=extract_references(cve),
         )
         span.set_attribute("tool.success", True)
         span.set_attribute("patch.has_fix", has_fix)
@@ -159,5 +145,6 @@ async def patch_lookup(cve_id: CveIdStr) -> PatchAvailability:
             cve_id=cve_id,
             has_fix=has_fix,
             entries=len(entries),
+            dropped=dropped,
         )
         return result

@@ -39,20 +39,37 @@ const LANES: Lane[] = [
   {
     icon: Cpu,
     title: "Model-authored",
-    authority: "written by the LLM, tool-grounded",
+    authority: "written by the LLM, not re-checked",
     accent: "text-warning",
     detail:
-      "The LLM writes these, constrained to a typed TriageReport schema and grounded in the tool returns. The grounding verifier re-checks every tool-derived claim against what the tools actually returned.",
-    fields: ["summary", "recommended action", "confidence", "reasoning chain"],
+      "The LLM writes these from the tool returns, constrained to a typed TriageReport schema. No code compares them with what the tools returned: they are the model's reading of the run, and confidence is its own estimate.",
+    fields: [
+      "summary",
+      "severity",
+      "affected products",
+      "ATT&CK names, tactics + mitigations",
+      "recommended action",
+      "confidence",
+      "signal coverage",
+      "reasoning chain",
+    ],
   },
   {
     icon: Database,
     title: "External feed data",
-    authority: "verbatim from the source feeds",
+    authority: "copied by the model, re-checked by code",
     accent: "text-[hsl(var(--severity-low))]",
     detail:
-      "Pulled from NVD, CISA KEV, FIRST EPSS, Exploit-DB / GitHub, OSV.dev and MITRE ATT&CK by the typed tools. Untrusted free text (vendor descriptions, scan banners) is fenced before reaching the model so it is read as data, not instructions.",
-    fields: ["CVE / CVSS / CWE", "KEV + EPSS", "exploit signals", "ATT&CK mapping"],
+      "The typed tools pull these from NVD, CISA KEV, FIRST EPSS, Exploit-DB / GitHub, OSV.dev and MITRE ATT&CK. The model copies them into the report and the grounding verifier checks them against the tool returns; a value it left blank, such as a missing CVSS score, is not flagged. Untrusted free text (vendor descriptions, scan banners) is fenced before reaching the model so it is read as data, not instructions. A description the model copies into a CVE card is not re-checked.",
+    fields: [
+      "CVE id",
+      "CVSS score",
+      "KEV + due date",
+      "ransomware flag",
+      "EPSS",
+      "public exploit",
+      "ATT&CK ids",
+    ],
   },
 ];
 
@@ -139,10 +156,12 @@ export function ProvenanceNote({ shared = false }: { shared?: boolean }) {
               ) : (
                 <p className="text-xs leading-relaxed">
                   This boundary is the injection-resistance story: a prompt injection
-                  that fully persuades the model still cannot move the verdict from{" "}
-                  <span className="font-semibold">Act</span> to{" "}
-                  <span className="font-semibold">Track</span>, because the model
-                  does not hold that pen. The deterministic lane does.{" "}
+                  that fully persuades the model still cannot pull the verdict below
+                  what the KEV, EPSS and exploit returns call for, even by leaving a
+                  CVE out of the report, because the model does not hold that pen.
+                  The deterministic lane does. The injection can still steer which
+                  tools run; where no tool returned a signal, the verdict goes
+                  without it or takes the model&apos;s value and says so.{" "}
                   <Link
                     href="/guide#ssvc"
                     className="font-medium text-primary hover:underline print:hidden"
