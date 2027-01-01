@@ -9,13 +9,13 @@
 # repo (the python and node base images). The pin is exact and matches the uv
 # that writes uv.lock.
 # ============================================================================
-FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 # ============================================================================
 # Builder stage: install dependencies into a virtualenv using uv.
 # Kept separate from runtime so the final image does not carry uv or its cache.
 # ============================================================================
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 # The uv binary from the official distroless image (small, signed).
 COPY --from=uv /uv /usr/local/bin/uv
@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ============================================================================
 # Runtime stage: minimal Python image, non-root user, only the venv and src.
 # ============================================================================
-FROM python:3.14-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 # Pull latest Debian security patches in the runtime stage. Without this,
 # the image inherits every CVE in whatever snapshot `python:3.14-slim` was
